@@ -1,5 +1,5 @@
 name: Publish official builds
-run-name: Voxel Industry ${{ inputs.release_tag }} release
+run-name: Voxel Industry ${{ inputs.release_tag }} release (${{ inputs.request_id }})
 on:
   workflow_dispatch:
     inputs:
@@ -11,6 +11,11 @@ on:
         description: Exact current private main commit SHA
         required: true
         type: string
+      request_id:
+        description: Unique release invocation identifier
+        type: string
+        default: manual
+        required: false
 permissions:
   contents: read
 concurrency:
