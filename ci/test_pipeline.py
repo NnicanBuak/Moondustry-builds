@@ -12,11 +12,11 @@ import pipeline as p
 class PublicArtifacts(unittest.TestCase):
     def package(self, root, platform, extra=None, profile=b"release\n"):
         runtime, _, suffix = p.PLATFORMS[platform]
-        prefix = f"voxel-industry-{platform}/"
-        executable = "voxel-industry.exe" if platform.startswith("windows") else "voxel-industry"
+        prefix = f"moondustry-{platform}/"
+        executable = "moondustry.exe" if platform.startswith("windows") else "moondustry"
         files = {prefix + executable: b"test executable", prefix + runtime: b"fixture-runtime", prefix + "ThirdPartySoftwareNotice.txt": b"notice", prefix + "build-profile.txt": profile, prefix + "LICENSE.txt": (p.ROOT / "LICENSE.txt").read_bytes(), prefix + "assets/materials.ron": b"data"}
         if extra: files[prefix + extra] = b"private fixture"
-        archive = root / f"voxel-industry-{platform}{suffix}"
+        archive = root / f"moondustry-{platform}{suffix}"
         if suffix == ".zip":
             with zipfile.ZipFile(archive, "w") as z:
                 for name, data in files.items(): z.writestr(name, data)

@@ -14,8 +14,8 @@ import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = "NnicanBuak/voxel-industry"
-PUBLIC = "NnicanBuak/voxel-industry-builds"
+SOURCE = "NnicanBuak/Moondustry"
+PUBLIC = "NnicanBuak/Moondustry-builds"
 PLATFORMS = {
     "windows-x64": ("EOSSDK-Win64-Shipping.dll", "8388bf14d862eac527263d76a5fb144062622b3c38b6043286ccb7767ed6aaf9", ".zip"),
     "linux-x64": ("libEOSSDK-Linux-Shipping.so", "7e499189a490e7ed39f13cd752a95642ea7ef56da037d326e12eb26d39ac20ae", ".tar.gz"),
@@ -106,9 +106,9 @@ def digest(stream):
 
 def public_archive(path, platform):
     runtime, runtime_sha, suffix = PLATFORMS[platform]
-    top = f"voxel-industry-{platform}/"
-    expected = {top + "voxel-industry" + (".exe" if platform.startswith("windows") else ""), top + runtime, top + "ThirdPartySoftwareNotice.txt", top + "build-profile.txt", top + "LICENSE.txt", top + "assets/materials.ron"}
-    require(path.name == f"voxel-industry-{platform}{suffix}", "Unexpected archive name")
+    top = f"moondustry-{platform}/"
+    expected = {top + "moondustry" + (".exe" if platform.startswith("windows") else ""), top + runtime, top + "ThirdPartySoftwareNotice.txt", top + "build-profile.txt", top + "LICENSE.txt", top + "assets/materials.ron"}
+    require(path.name == f"moondustry-{platform}{suffix}", "Unexpected archive name")
     sidecar = path.with_name(path.name + ".sha256")
     require(sidecar.is_file() and sidecar.stat().st_size <= 256, "Invalid checksum sidecar")
     with path.open("rb") as f:
@@ -147,7 +147,7 @@ def build(platform):
     require(all(env.get(n, "").strip() for n in EOS), "Missing EOS client configuration")
     print(f"Building {platform}; private compiler output suppressed.", flush=True)
     quiet([sys.executable, "scripts/package.py", "--require-eos-credentials"], cwd=source, env=env, label=f"{platform} build and package")
-    filename = f"voxel-industry-{platform}{PLATFORMS[platform][2]}"
+    filename = f"moondustry-{platform}{PLATFORMS[platform][2]}"
     files = public_archive(source / "dist" / (tag + "-release") / filename, platform)
     out = ROOT / "verified-artifact"
     require(not out.exists(), "Unexpected artifact staging directory")
@@ -162,15 +162,15 @@ def publish():
     tag, sha = identity()
     token = os.environ["GH_TOKEN"]
     root = ROOT / "verified-downloads"
-    expected = {f"voxel-industry-{p}{v[2]}{s}" for p, v in PLATFORMS.items() for s in ("", ".sha256")}
+    expected = {f"moondustry-{p}{v[2]}{s}" for p, v in PLATFORMS.items() for s in ("", ".sha256")}
     require(root.is_dir() and {p.name for p in root.iterdir()} == expected and all(p.is_file() for p in root.iterdir()), "Incomplete or unexpected build artifact set")
-    assets = [f for p, v in PLATFORMS.items() for f in public_archive(root / f"voxel-industry-{p}{v[2]}", p)]
+    assets = [f for p, v in PLATFORMS.items() for f in public_archive(root / f"moondustry-{p}{v[2]}", p)]
     check_version(token, PUBLIC, tag)
     public_sha = os.environ["GITHUB_SHA"]
     require(re.fullmatch(r"[0-9a-f]{40}", public_sha), "Invalid public release commit")
     api(token, f"repos/{PUBLIC}/git/refs", "--method", "POST", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={public_sha}")
-    notes = f"Official Voxel Industry {tag} builds for Windows x64, Linux x64 and macOS ARM64. Build revision: {sha[:12]}. Share official release links, not copies of the game."
-    quiet(["gh", "release", "create", tag, *map(str, assets), "--repo", PUBLIC, "--verify-tag", "--draft", "--title", f"Voxel Industry {tag}", "--notes", notes], label="Create draft release")
+    notes = f"Official Moondustry {tag} builds for Windows x64, Linux x64 and macOS ARM64. Build revision: {sha[:12]}. Share official release links, not copies of the game."
+    quiet(["gh", "release", "create", tag, *map(str, assets), "--repo", PUBLIC, "--verify-tag", "--draft", "--title", f"Moondustry {tag}", "--notes", notes], label="Create draft release")
     info = json.loads(quiet(["gh", "release", "view", tag, "--repo", PUBLIC, "--json", "assets,isDraft"], capture=True, label="Verify release assets"))
     require(info["isDraft"] and {a["name"] for a in info["assets"]} == expected and len(info["assets"]) == len(expected), "Incomplete draft release")
     quiet(["gh", "release", "edit", tag, "--repo", PUBLIC, "--draft=false"], label="Publish verified release")

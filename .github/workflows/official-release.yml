@@ -1,5 +1,5 @@
 name: Publish official builds
-run-name: Voxel Industry ${{ inputs.release_tag }} release (${{ inputs.request_id }})
+run-name: Moondustry ${{ inputs.release_tag }} release (${{ inputs.request_id }})
 on:
   workflow_dispatch:
     inputs:
@@ -26,7 +26,7 @@ env:
   SOURCE_SHA: ${{ inputs.source_sha }}
 jobs:
   preflight:
-    if: github.repository == 'NnicanBuak/voxel-industry-builds' && github.ref == 'refs/heads/main'
+    if: github.repository == 'NnicanBuak/Moondustry-builds' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
