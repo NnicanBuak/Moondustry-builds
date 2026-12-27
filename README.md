@@ -1,9 +1,11 @@
 # Moondustry — Official Builds
 
-This repository distributes the official compiled game builds. Download archives from the [Releases](https://github.com/NnicanBuak/Moondustry-builds/releases) page.
+This is the public repository for compiled versions of Moondustry. All public in-development (InDev) builds will be archived here. Alpha and beta versions may also be published here as development progresses.
+
+Download available builds and their SHA-256 checksums from [Releases](https://github.com/NnicanBuak/Moondustry-builds/releases). InDev builds are experimental and may contain bugs, incomplete features, and breaking changes.
 
 The game is proprietary. Source code is not included. Please share official release links rather than re-uploading builds. See [LICENSE.txt](LICENSE.txt).
 
 ## Release automation
 
-Maintainers manually dispatch **Publish official builds** on the default branch with a version tag and the exact current private source revision. Standard hosted Windows, Linux and macOS runners compile in temporary checkouts; source, raw compiler logs, caches and debug symbols are never uploaded. The publish job independently verifies the three release archives and checksums, refuses existing version tags/releases and publishes only the six verified files. Debug packages remain private. All compiler output is suppressed on the public workflow; a failing build reports only the safe stage and exit status.
+Maintainers request debug or release builds using **Publish official builds**, with a version tag and the exact private source revision. Standard hosted Windows, Linux and macOS runners compile in temporary checkouts; source, raw compiler logs, caches and debug-symbol files are never uploaded. The publish job verifies the three platform archives and their SHA-256 checksums, refuses existing version tags/releases, and publishes only the six verified files. Debug builds are published as prereleases. Compiler output is suppressed on the public workflow; a failing build reports only the safe stage and exit status.
