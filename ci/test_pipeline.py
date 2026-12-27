@@ -42,12 +42,29 @@ class PublicArtifacts(unittest.TestCase):
                     archive.with_name(archive.name + ".sha256").write_text("bad", encoding="ascii")
                     with self.assertRaises(ValueError): p.public_archive(archive, platform)
 
+    def test_debug_profile_separate_and_no_symbols(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            platform = "windows-x64"
+            runtime, _, suffix = p.PLATFORMS[platform]
+            with patch.dict(p.PLATFORMS, {platform: (runtime, hashlib.sha256(b"fixture-runtime").hexdigest(), suffix)}):
+                archive = self.package(root, platform, profile=b"debug\n")
+                self.assertEqual(len(p.public_archive(archive, platform, "debug")), 2)
+                with self.assertRaises(ValueError): p.public_archive(archive, platform, "release")
+                with self.assertRaises(ValueError): p.public_archive(self.package(root, platform, "moondustry.pdb", profile=b"debug\n"), platform, "debug")
+        self.assertEqual(p.publication_tag("v0.6.14", "debug"), "v0.6.14-debug")
+        self.assertEqual(p.publication_tag("v0.6.14", "release"), "v0.6.14")
+        with patch.object(p, "api", side_effect=[b"v0.6.14\n", b"[]", b"[]"]):
+            p.check_version("test", p.PUBLIC, "v0.6.14-debug")
+        with patch.object(p, "api", return_value=b"v0.6.14-debug\n"):
+            with self.assertRaises(ValueError): p.check_version("test", p.PUBLIC, "v0.6.14-debug")
+
     def test_both_version_aliases_block_publication(self):
         for existing in [b"v0.6.13\n", b"0.6.13\n"]:
             with patch.object(p, "api", return_value=existing):
                 with self.assertRaises(ValueError): p.check_version("test", p.PUBLIC, "v0.6.13")
-        for alias in ("v0.6.13", "0.6.13"):
-            with patch.object(p, "api", side_effect=[b"", b"[]", b"[]"]) as api:
+        for alias in ("v0.6.13", "0.6.13", "v0.6.13-release", "0.6.13-release"):
+            with patch.object(p, "api", side_effect=[b"", b"[]", b"[]", b"[]", b"[]"]) as api:
                 p.check_version("test", p.PUBLIC, "v0.6.13")
                 self.assertTrue(any(f"tags/{alias}" in call.args[1] for call in api.call_args_list))
 

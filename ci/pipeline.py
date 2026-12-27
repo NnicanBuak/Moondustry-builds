@@ -33,11 +33,22 @@ def require(condition, message):
         raise PipelineError(message)
 
 
+def profile():
+    value = os.environ.get("BUILD_PROFILE", "release")
+    require(value in ("debug", "release"), "Invalid build profile")
+    return value
+
+
+def publication_tag(base_tag, selected_profile):
+    return base_tag + "-debug" if selected_profile == "debug" else base_tag
+
+
 def identity():
     tag, sha = os.environ.get("RELEASE_TAG", ""), os.environ.get("SOURCE_SHA", "")
     require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag), "Invalid version tag")
     require(re.fullmatch(r"[0-9a-f]{40}", sha), "Invalid source SHA")
     require(os.environ.get("GITHUB_REPOSITORY") == PUBLIC and os.environ.get("GITHUB_REF") == "refs/heads/main", "Wrong workflow repository or ref")
+    profile()
     return tag, sha
 
 
@@ -55,6 +66,8 @@ def api(token, endpoint, *extra):
 
 def check_version(token, repo, tag):
     aliases = {tag, tag[1:]}
+    if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        aliases |= {tag + "-release", tag[1:] + "-release"}
     releases = api(token, f"repos/{repo}/releases?per_page=100", "--paginate", "--jq", ".[].tag_name").decode().splitlines()
     require(not aliases.intersection(releases), "Release version already exists")
     for alias in aliases:
@@ -91,8 +104,9 @@ def preflight():
     require(all(os.environ.get(n, "").strip() for n in EOS), "Missing EOS client configuration")
     source_head = json.loads(api(source_token, f"repos/{SOURCE}/git/ref/heads/main"))["object"]["sha"]
     require(source_head == sha, "Requested SHA is not the current private main")
-    check_version(source_token, SOURCE, tag)
-    check_version(public_token, PUBLIC, tag)
+    actual_tag = publication_tag(tag, profile())
+    check_version(source_token, SOURCE, actual_tag)
+    check_version(public_token, PUBLIC, actual_tag)
     manifest = json.loads(api(source_token, f"repos/{SOURCE}/contents/Cargo.toml?ref={sha}"))
     require(manifest.get("encoding") == "base64", "Unexpected manifest response")
     version = tomllib.loads(base64.b64decode(manifest["content"]).decode("utf-8"))["workspace"]["package"]["version"]
@@ -104,7 +118,8 @@ def digest(stream):
     return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def public_archive(path, platform):
+def public_archive(path, platform, selected_profile="release"):
+    require(selected_profile in ("release", "debug"), "Invalid package profile")
     runtime, runtime_sha, suffix = PLATFORMS[platform]
     top = f"moondustry-{platform}/"
     expected = {top + "moondustry" + (".exe" if platform.startswith("windows") else ""), top + runtime, top + "ThirdPartySoftwareNotice.txt", top + "build-profile.txt", top + "LICENSE.txt", top + "assets/materials.ron"}
@@ -122,7 +137,7 @@ def public_archive(path, platform):
             require(all(not e.is_dir() and not stat.S_ISLNK(e.external_attr >> 16) for e in entries), "Non-file archive member")
             with z.open(top + runtime) as f:
                 require(digest(f) == runtime_sha, "EOS runtime checksum mismatch")
-            require(z.read(top + "build-profile.txt") == b"release\n", "Not a release package")
+            require(z.read(top + "build-profile.txt") == (selected_profile + "\n").encode("ascii"), "Wrong package profile")
             license_bytes = z.read(top + "LICENSE.txt")
     else:
         with tarfile.open(path, "r:gz") as t:
@@ -130,7 +145,7 @@ def public_archive(path, platform):
             require(len(entries) == len(expected) and {e.name for e in entries} == expected and all(e.isfile() for e in entries), "Unexpected archive members")
             with t.extractfile(top + runtime) as f:
                 require(digest(f) == runtime_sha, "EOS runtime checksum mismatch")
-            require(t.extractfile(top + "build-profile.txt").read() == b"release\n", "Not a release package")
+            require(t.extractfile(top + "build-profile.txt").read() == (selected_profile + "\n").encode("ascii"), "Wrong package profile")
             license_bytes = t.extractfile(top + "LICENSE.txt").read()
     require(normalize(license_bytes) == normalize((ROOT / "LICENSE.txt").read_bytes()), "Distribution license mismatch")
     return (path, sidecar)
@@ -143,44 +158,68 @@ def build(platform):
     require(source.is_dir(), "Missing validated source checkout")
     # Compile without repository credentials, Actions command files or raw output.
     env = {k: v for k, v in os.environ.items() if k not in {"SOURCE_READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE", "GITHUB_EVENT_PATH"} and not k.startswith("ACTIONS_")}
-    env.update(CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_STRIP="debuginfo")
+    selected_profile = profile()
+    env.update(CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_STRIP="debuginfo",
+               CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_DEV_STRIP="debuginfo")
     require(all(env.get(n, "").strip() for n in EOS), "Missing EOS client configuration")
     print(f"Building {platform}; private compiler output suppressed.", flush=True)
-    quiet([sys.executable, "scripts/package.py", "--require-eos-credentials"], cwd=source, env=env, label=f"{platform} build and package")
+    args = [sys.executable, "scripts/package.py", "--public", "--require-eos-credentials"]
+    if selected_profile == "debug":
+        args.append("--debug")
+    quiet(args, cwd=source, env=env, label=f"{platform} {selected_profile} build and package")
     filename = f"moondustry-{platform}{PLATFORMS[platform][2]}"
-    files = public_archive(source / "dist" / (tag + "-release") / filename, platform)
+    files = public_archive(source / "dist" / (tag + "-" + selected_profile) / filename, platform, selected_profile)
     out = ROOT / "verified-artifact"
     require(not out.exists(), "Unexpected artifact staging directory")
     out.mkdir()
     for f in files:
         shutil.copy2(f, out / f.name)
-    public_archive(out / filename, platform)
+    public_archive(out / filename, platform, selected_profile)
     print(f"{platform} verified: binary package and SHA-256 only.")
 
 
 def publish():
-    tag, sha = identity()
+    version, sha = identity()
+    selected_profile = profile()
+    tag = publication_tag(version, selected_profile)
     token = os.environ["GH_TOKEN"]
     root = ROOT / "verified-downloads"
     expected = {f"moondustry-{p}{v[2]}{s}" for p, v in PLATFORMS.items() for s in ("", ".sha256")}
     require(root.is_dir() and {p.name for p in root.iterdir()} == expected and all(p.is_file() for p in root.iterdir()), "Incomplete or unexpected build artifact set")
-    assets = [f for p, v in PLATFORMS.items() for f in public_archive(root / f"moondustry-{p}{v[2]}", p)]
+    assets = [f for p, v in PLATFORMS.items() for f in public_archive(root / f"moondustry-{p}{v[2]}", p, selected_profile)]
     check_version(token, PUBLIC, tag)
     public_sha = os.environ["GITHUB_SHA"]
     require(re.fullmatch(r"[0-9a-f]{40}", public_sha), "Invalid public release commit")
     api(token, f"repos/{PUBLIC}/git/refs", "--method", "POST", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={public_sha}")
     notes = f"Official Moondustry {tag} builds for Windows x64, Linux x64 and macOS ARM64. Build revision: {sha[:12]}. Share official release links, not copies of the game."
-    quiet(["gh", "release", "create", tag, *map(str, assets), "--repo", PUBLIC, "--verify-tag", "--draft", "--title", f"Moondustry {tag}", "--notes", notes], label="Create draft release")
+    release_args = ["gh", "release", "create", tag, *map(str, assets), "--repo", PUBLIC, "--verify-tag", "--draft", "--title", f"Moondustry {tag}", "--notes", notes]
+    if selected_profile == "debug":
+        release_args.append("--prerelease")
+    quiet(release_args, label="Create draft release")
     info = json.loads(quiet(["gh", "release", "view", tag, "--repo", PUBLIC, "--json", "assets,isDraft"], capture=True, label="Verify release assets"))
     require(info["isDraft"] and {a["name"] for a in info["assets"]} == expected and len(info["assets"]) == len(expected), "Incomplete draft release")
     quiet(["gh", "release", "edit", tag, "--repo", PUBLIC, "--draft=false"], label="Publish verified release")
     print(f"Published https://github.com/{PUBLIC}/releases/tag/{tag}")
 
 
+def request():
+    if os.environ.get("GITHUB_EVENT_NAME") == "push":
+        raw = json.loads((ROOT / "ci" / "build-request.json").read_text(encoding="utf-8"))
+        tag, sha, selected = raw["version"], raw["source_sha"], raw["profile"]
+    else:
+        tag, sha, selected = os.environ["RELEASE_TAG"], os.environ["SOURCE_SHA"], os.environ.get("BUILD_PROFILE", "release")
+    os.environ.update(RELEASE_TAG=tag, SOURCE_SHA=sha, BUILD_PROFILE=selected)
+    identity()
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        output.write(f"tag={tag}\nsha={sha}\nprofile={selected}\n")
+    print(f"Validated request for {publication_tag(tag, selected)}.")
+
+
 def main():
     try:
         command = sys.argv[1]
-        if command == "preflight": preflight()
+        if command == "request": request()
+        elif command == "preflight": preflight()
         elif command == "checkout": checkout(); print("Exact private source checked out.")
         elif command == "build": build(sys.argv[2])
         elif command == "publish": publish()
@@ -190,7 +229,7 @@ def main():
         return 1
     except (ValueError, KeyError, OSError, tarfile.TarError, zipfile.BadZipFile, IndexError):
         # Do not echo arbitrary exception messages, paths, data, or tracebacks.
-        print(f"CI stage failed: {sys.argv[1] if len(sys.argv)>1 and sys.argv[1] in ('preflight','checkout','build','publish') else 'unknown'}. Private details suppressed.", file=sys.stderr)
+        print(f"CI stage failed: {sys.argv[1] if len(sys.argv)>1 and sys.argv[1] in ('request','preflight','checkout','build','publish') else 'unknown'}. Private details suppressed.", file=sys.stderr)
         return 1
     return 0
 
