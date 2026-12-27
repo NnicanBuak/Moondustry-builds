@@ -1,0 +1,199 @@
+"""Public CI orchestrator; never print private checkout or compiler diagnostics."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tomllib
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = "NnicanBuak/voxel-industry"
+PUBLIC = "NnicanBuak/voxel-industry-builds"
+PLATFORMS = {
+    "windows-x64": ("EOSSDK-Win64-Shipping.dll", "8388bf14d862eac527263d76a5fb144062622b3c38b6043286ccb7767ed6aaf9", ".zip"),
+    "linux-x64": ("libEOSSDK-Linux-Shipping.so", "7e499189a490e7ed39f13cd752a95642ea7ef56da037d326e12eb26d39ac20ae", ".tar.gz"),
+    "macos-arm64": ("libEOSSDK-Mac-Shipping.dylib", "9947d64bfb28ee49c946d3be676b86b45c24cdb47d0ad1617eae37963555eadf", ".tar.gz"),
+}
+EOS = ("VI_EOS_PRODUCT_ID", "VI_EOS_SANDBOX_ID", "VI_EOS_DEPLOYMENT_ID", "VI_EOS_CLIENT_ID", "VI_EOS_CLIENT_SECRET")
+
+
+class PipelineError(ValueError):
+    """Only fixed safe public validation messages."""
+
+
+def require(condition, message):
+    if not condition:
+        raise PipelineError(message)
+
+
+def identity():
+    tag, sha = os.environ.get("RELEASE_TAG", ""), os.environ.get("SOURCE_SHA", "")
+    require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag), "Invalid version tag")
+    require(re.fullmatch(r"[0-9a-f]{40}", sha), "Invalid source SHA")
+    require(os.environ.get("GITHUB_REPOSITORY") == PUBLIC and os.environ.get("GITHUB_REF") == "refs/heads/main", "Wrong workflow repository or ref")
+    return tag, sha
+
+
+def quiet(args, *, cwd=None, env=None, capture=False, label="Command"):
+    result = subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    require(result.returncode == 0, f"{label} failed (exit {result.returncode})")
+    return result.stdout if capture else None
+
+
+def api(token, endpoint, *extra):
+    require(bool(token), "Required repository credential missing")
+    env = dict(os.environ, GH_TOKEN=token)
+    return quiet(["gh", "api", endpoint, *extra], env=env, capture=True, label="GitHub verification")
+
+
+def check_version(token, repo, tag):
+    aliases = {tag, tag[1:]}
+    releases = api(token, f"repos/{repo}/releases?per_page=100", "--paginate", "--jq", ".[].tag_name").decode().splitlines()
+    require(not aliases.intersection(releases), "Release version already exists")
+    for alias in aliases:
+        refs = json.loads(api(token, f"repos/{repo}/git/matching-refs/tags/{alias}"))
+        require(isinstance(refs, list), "Unexpected tag response")
+        require(not any(ref["ref"] == f"refs/tags/{alias}" for ref in refs), "Release tag already exists")
+
+
+def checkout():
+    _, sha = identity()
+    token = os.environ.get("SOURCE_READ_TOKEN", "")
+    require(bool(token), "Source credential missing")
+    # No credential persisted in git config or printed to the run log.
+    source = Path(os.environ["RUNNER_TEMP"]) / "private-source"
+    require(not source.exists(), "Unexpected checkout directory")
+    source.mkdir()
+    auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0=f"Authorization: Basic {auth}")
+    quiet(["git", "init", "-q"], cwd=source, label="Initialize temporary source")
+    quiet(["git", "remote", "add", "origin", f"https://github.com/{SOURCE}.git"], cwd=source, label="Set source remote")
+    quiet(["git", "fetch", "--depth=1", "--no-tags", "origin", sha], cwd=source, env=env, label="Fetch exact source")
+    quiet(["git", "checkout", "--quiet", "--detach", "FETCH_HEAD"], cwd=source, label="Checkout exact source")
+    require(quiet(["git", "rev-parse", "HEAD"], cwd=source, capture=True, label="Check revision").decode().strip() == sha, "Source revision mismatch")
+    tag, _ = identity()
+    version = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    require(tag == f"v{version}", "Cargo version does not match release tag")
+    return source
+
+
+def preflight():
+    tag, sha = identity()
+    source_token = os.environ.get("SOURCE_READ_TOKEN", "")
+    public_token = os.environ.get("GH_TOKEN", "")
+    require(all(os.environ.get(n, "").strip() for n in EOS), "Missing EOS client configuration")
+    source_head = json.loads(api(source_token, f"repos/{SOURCE}/git/ref/heads/main"))["object"]["sha"]
+    require(source_head == sha, "Requested SHA is not the current private main")
+    check_version(source_token, SOURCE, tag)
+    check_version(public_token, PUBLIC, tag)
+    manifest = json.loads(api(source_token, f"repos/{SOURCE}/contents/Cargo.toml?ref={sha}"))
+    require(manifest.get("encoding") == "base64", "Unexpected manifest response")
+    version = tomllib.loads(base64.b64decode(manifest["content"]).decode("utf-8"))["workspace"]["package"]["version"]
+    require(tag == f"v{version}", "Cargo version does not match release tag")
+    print("Version, source revision and credentials validated.")
+
+
+def digest(stream):
+    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def public_archive(path, platform):
+    runtime, runtime_sha, suffix = PLATFORMS[platform]
+    top = f"voxel-industry-{platform}/"
+    expected = {top + "voxel-industry" + (".exe" if platform.startswith("windows") else ""), top + runtime, top + "ThirdPartySoftwareNotice.txt", top + "build-profile.txt", top + "LICENSE.txt", top + "assets/materials.ron"}
+    require(path.name == f"voxel-industry-{platform}{suffix}", "Unexpected archive name")
+    sidecar = path.with_name(path.name + ".sha256")
+    require(sidecar.is_file() and sidecar.stat().st_size <= 256, "Invalid checksum sidecar")
+    with path.open("rb") as f:
+        actual = digest(f)
+    require(sidecar.read_text(encoding="ascii").split() == [actual, path.name], "Invalid archive checksum")
+    normalize = lambda data: data.decode("utf-8-sig").replace("\r\n", "\n").strip()
+    if suffix == ".zip":
+        with zipfile.ZipFile(path) as z:
+            entries = z.infolist()
+            require(len(entries) == len(expected) and {e.filename for e in entries} == expected, "Unexpected archive members")
+            require(all(not e.is_dir() and not stat.S_ISLNK(e.external_attr >> 16) for e in entries), "Non-file archive member")
+            with z.open(top + runtime) as f:
+                require(digest(f) == runtime_sha, "EOS runtime checksum mismatch")
+            require(z.read(top + "build-profile.txt") == b"release\n", "Not a release package")
+            license_bytes = z.read(top + "LICENSE.txt")
+    else:
+        with tarfile.open(path, "r:gz") as t:
+            entries = t.getmembers()
+            require(len(entries) == len(expected) and {e.name for e in entries} == expected and all(e.isfile() for e in entries), "Unexpected archive members")
+            with t.extractfile(top + runtime) as f:
+                require(digest(f) == runtime_sha, "EOS runtime checksum mismatch")
+            require(t.extractfile(top + "build-profile.txt").read() == b"release\n", "Not a release package")
+            license_bytes = t.extractfile(top + "LICENSE.txt").read()
+    require(normalize(license_bytes) == normalize((ROOT / "LICENSE.txt").read_bytes()), "Distribution license mismatch")
+    return (path, sidecar)
+
+
+def build(platform):
+    tag, _ = identity()
+    require(platform in PLATFORMS, "Unknown platform")
+    source = Path(os.environ["RUNNER_TEMP"]) / "private-source"
+    require(source.is_dir(), "Missing validated source checkout")
+    # Compile without repository credentials, Actions command files or raw output.
+    env = {k: v for k, v in os.environ.items() if k not in {"SOURCE_READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE", "GITHUB_EVENT_PATH"} and not k.startswith("ACTIONS_")}
+    env.update(CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_STRIP="debuginfo")
+    require(all(env.get(n, "").strip() for n in EOS), "Missing EOS client configuration")
+    print(f"Building {platform}; private compiler output suppressed.", flush=True)
+    quiet([sys.executable, "scripts/package.py", "--require-eos-credentials"], cwd=source, env=env, label=f"{platform} build and package")
+    filename = f"voxel-industry-{platform}{PLATFORMS[platform][2]}"
+    files = public_archive(source / "dist" / (tag + "-release") / filename, platform)
+    out = ROOT / "verified-artifact"
+    require(not out.exists(), "Unexpected artifact staging directory")
+    out.mkdir()
+    for f in files:
+        shutil.copy2(f, out / f.name)
+    public_archive(out / filename, platform)
+    print(f"{platform} verified: binary package and SHA-256 only.")
+
+
+def publish():
+    tag, sha = identity()
+    token = os.environ["GH_TOKEN"]
+    root = ROOT / "verified-downloads"
+    expected = {f"voxel-industry-{p}{v[2]}{s}" for p, v in PLATFORMS.items() for s in ("", ".sha256")}
+    require(root.is_dir() and {p.name for p in root.iterdir()} == expected and all(p.is_file() for p in root.iterdir()), "Incomplete or unexpected build artifact set")
+    assets = [f for p, v in PLATFORMS.items() for f in public_archive(root / f"voxel-industry-{p}{v[2]}", p)]
+    check_version(token, PUBLIC, tag)
+    public_sha = os.environ["GITHUB_SHA"]
+    require(re.fullmatch(r"[0-9a-f]{40}", public_sha), "Invalid public release commit")
+    api(token, f"repos/{PUBLIC}/git/refs", "--method", "POST", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={public_sha}")
+    notes = f"Official Voxel Industry {tag} builds for Windows x64, Linux x64 and macOS ARM64. Build revision: {sha[:12]}. Share official release links, not copies of the game."
+    quiet(["gh", "release", "create", tag, *map(str, assets), "--repo", PUBLIC, "--verify-tag", "--draft", "--title", f"Voxel Industry {tag}", "--notes", notes], label="Create draft release")
+    info = json.loads(quiet(["gh", "release", "view", tag, "--repo", PUBLIC, "--json", "assets,isDraft"], capture=True, label="Verify release assets"))
+    require(info["isDraft"] and {a["name"] for a in info["assets"]} == expected and len(info["assets"]) == len(expected), "Incomplete draft release")
+    quiet(["gh", "release", "edit", tag, "--repo", PUBLIC, "--draft=false"], label="Publish verified release")
+    print(f"Published https://github.com/{PUBLIC}/releases/tag/{tag}")
+
+
+def main():
+    try:
+        command = sys.argv[1]
+        if command == "preflight": preflight()
+        elif command == "checkout": checkout(); print("Exact private source checked out.")
+        elif command == "build": build(sys.argv[2])
+        elif command == "publish": publish()
+        else: raise ValueError("Invalid CI stage")
+    except PipelineError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except (ValueError, KeyError, OSError, tarfile.TarError, zipfile.BadZipFile, IndexError):
+        # Do not echo arbitrary exception messages, paths, data, or tracebacks.
+        print(f"CI stage failed: {sys.argv[1] if len(sys.argv)>1 and sys.argv[1] in ('preflight','checkout','build','publish') else 'unknown'}. Private details suppressed.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

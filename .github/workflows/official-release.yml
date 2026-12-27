@@ -1,0 +1,112 @@
+name: Publish official builds
+run-name: Voxel Industry ${{ inputs.release_tag }} release
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Workspace version tag (vX.Y.Z)
+        required: true
+        type: string
+      source_sha:
+        description: Exact current private main commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+env:
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  SOURCE_SHA: ${{ inputs.source_sha }}
+jobs:
+  preflight:
+    if: github.repository == 'NnicanBuak/voxel-industry-builds' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c
+        with:
+          python-version: '3.12'
+      - name: Validate release, source and configuration
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          VI_EOS_PRODUCT_ID: ${{ secrets.VI_EOS_PRODUCT_ID }}
+          VI_EOS_SANDBOX_ID: ${{ secrets.VI_EOS_SANDBOX_ID }}
+          VI_EOS_DEPLOYMENT_ID: ${{ secrets.VI_EOS_DEPLOYMENT_ID }}
+          VI_EOS_CLIENT_ID: ${{ secrets.VI_EOS_CLIENT_ID }}
+          VI_EOS_CLIENT_SECRET: ${{ secrets.VI_EOS_CLIENT_SECRET }}
+        run: python ci/pipeline.py preflight
+  build:
+    needs: preflight
+    name: ${{ matrix.platform }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2025
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c
+        with:
+          python-version: '3.12'
+      - name: Fetch exact private source
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+        run: python ci/pipeline.py checkout
+      - name: Native Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev libxkbcommon-dev libx11-dev libwayland-dev
+      - name: Rust toolchain
+        shell: bash
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Compile and verify distribution
+        env:
+          VI_EOS_PRODUCT_ID: ${{ secrets.VI_EOS_PRODUCT_ID }}
+          VI_EOS_SANDBOX_ID: ${{ secrets.VI_EOS_SANDBOX_ID }}
+          VI_EOS_DEPLOYMENT_ID: ${{ secrets.VI_EOS_DEPLOYMENT_ID }}
+          VI_EOS_CLIENT_ID: ${{ secrets.VI_EOS_CLIENT_ID }}
+          VI_EOS_CLIENT_SECRET: ${{ secrets.VI_EOS_CLIENT_SECRET }}
+        run: python ci/pipeline.py build ${{ matrix.platform }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-${{ matrix.platform }}
+          path: verified-artifact/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: verified-*
+          path: verified-downloads
+          merge-multiple: true
+      - name: Publish only independently verified binary archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python ci/pipeline.py publish
