@@ -1,0 +1,11 @@
+Voxel Industry — Binary Distribution License
+
+Copyright (c) 2026 NnicanBuak. All rights reserved.
+
+You may download, install, and run an officially distributed copy of Voxel Industry for personal, non-commercial gameplay and testing. You may share links to official releases.
+
+Except where applicable law expressly permits otherwise, you may not redistribute, mirror, re-upload, sell, sublicense, or otherwise make copies of the game or its builds available to third parties without the copyright holder's prior written permission. No rights to the game's source code or assets are granted beyond the expressly permitted use of the game.
+
+Third-party components remain subject to their own licenses and notices, which are not restricted by this license.
+
+The game is provided as is, to the extent permitted by applicable law.
