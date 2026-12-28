@@ -10,11 +10,11 @@ import pipeline as p
 
 
 class PublicArtifacts(unittest.TestCase):
-    def package(self, root, platform, extra=None, profile=b"release\n"):
+    def package(self, root, platform, extra=None, profile=b"release\n", executable_data=b"test executable"):
         runtime, _, suffix = p.PLATFORMS[platform]
         prefix = f"moondustry-{platform}/"
         executable = "moondustry.exe" if platform.startswith("windows") else "moondustry"
-        files = {prefix + executable: b"test executable", prefix + runtime: b"fixture-runtime", prefix + "ThirdPartySoftwareNotice.txt": b"notice", prefix + "build-profile.txt": profile, prefix + "LICENSE.txt": (p.ROOT / "LICENSE.txt").read_bytes(), prefix + "assets/materials.ron": b"data"}
+        files = {prefix + executable: executable_data, prefix + runtime: b"fixture-runtime", prefix + "ThirdPartySoftwareNotice.txt": b"notice", prefix + "build-profile.txt": profile, prefix + "LICENSE.txt": (p.ROOT / "LICENSE.txt").read_bytes(), prefix + "assets/materials.ron": b"data"}
         if extra: files[prefix + extra] = b"private fixture"
         archive = root / f"moondustry-{platform}{suffix}"
         if suffix == ".zip":
@@ -115,6 +115,65 @@ class PublicArtifacts(unittest.TestCase):
                 out = root / "sealed"
                 out.mkdir()
                 p.seal_archive(inner, platform, "debug", out, password)
+
+    def test_public_build_requires_explicit_artifact_only_flag_in_both_profiles(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "private-source"
+            source.mkdir()
+            for profile in ("debug", "release"):
+                env = {"RUNNER_TEMP": temp, "BUILD_PROFILE": profile, **{key: "fixture" for key in p.EOS}}
+                with (patch.dict(p.os.environ, env),
+                      patch.object(p, "identity", return_value=("v1.2.3", "a" * 40)),
+                      patch.object(p.subprocess, "run", return_value=p.subprocess.CompletedProcess([], 0, stdout=b"")) as run,
+                      patch.object(p, "public_archive")):
+                    p.build("windows-x64")
+                    args = run.call_args.args[0]
+                    self.assertIn("--public", args)
+                    self.assertIn("--artifact-only-shaders", args)
+                    self.assertEqual("--debug" in args, profile == "debug")
+
+    def test_seal_scans_actual_archive_executable_and_fails_closed_before_staging(self):
+        # A synthetic verifier inspects the extracted exact executable; the real
+        # private-source checker is used by CI. Exercise every packaging format.
+        license_bytes = (p.ROOT / "LICENSE.txt").read_bytes()
+        for platform, (runtime, _, suffix) in p.PLATFORMS.copy().items():
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "LICENSE.txt").write_bytes(license_bytes)
+                source = root / "private-source"
+                scanner = source / "scripts/check_shader_artifacts.py"
+                scanner.parent.mkdir(parents=True)
+                scanner.write_text(
+                    "import os, sys\nfrom pathlib import Path\n"
+                    "assert not any(k in os.environ for k in ('MOONDUSTRY_BUILD_PASSWORD', 'GH_TOKEN', 'SOURCE_READ_TOKEN', 'GITHUB_OUTPUT', 'VI_EOS_CLIENT_SECRET'))\n"
+                    "sys.exit(1 if b'fixture-leak' in Path(sys.argv[1]).read_bytes() else 0)\n", encoding="utf-8")
+                dist = source / "dist/v1.2.3-debug"
+                dist.mkdir(parents=True)
+                env = {"RUNNER_TEMP": temp, "BUILD_PROFILE": "debug", "MOONDUSTRY_BUILD_PASSWORD": "fixture-password-only", "GH_TOKEN": "fixture", "GITHUB_OUTPUT": "fixture", "SOURCE_READ_TOKEN": "fixture", "VI_EOS_CLIENT_SECRET": "fixture"}
+                with (patch.object(p, "ROOT", root),
+                      patch.dict(p.PLATFORMS, {platform: (runtime, hashlib.sha256(b"fixture-runtime").hexdigest(), suffix)}),
+                      patch.dict(p.os.environ, env),
+                      patch.object(p, "identity", return_value=("v1.2.3", "a" * 40))):
+                    scanner_source = scanner.read_bytes()
+                    good = self.package(dist, platform, profile=b"debug\n")
+                    p.verify_archive_shaders(good, platform, source)
+                    bad = self.package(dist, platform, profile=b"debug\n", executable_data=b"fixture-leak")
+                    with patch.object(p, "seal_archive") as encrypt:
+                        with self.assertRaisesRegex(p.PipelineError, "Protected shader artifact verification failed"):
+                            p.seal(platform)
+                        encrypt.assert_not_called()
+                        self.assertFalse((root / "verified-artifact").exists())
+                        scanner.unlink()
+                        with self.assertRaisesRegex(p.PipelineError, "Missing required protected shader verifier"):
+                            p.seal(platform)
+                        encrypt.assert_not_called()
+                        self.assertFalse((root / "verified-artifact").exists())
+                    # Production stage succeeds only with the verified complete package.
+                    scanner.write_bytes(scanner_source)
+                    self.package(dist, platform, profile=b"debug\n")
+                    p.seal(platform)
+                    self.assertEqual({x.name for x in (root / "verified-artifact").iterdir()},
+                                     {p.sealed_name(platform), p.sealed_name(platform) + ".sha256"})
 
     def test_both_version_aliases_block_publication(self):
         for existing in [b"v0.6.13\n", b"0.6.13\n"]:

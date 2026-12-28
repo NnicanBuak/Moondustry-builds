@@ -118,7 +118,7 @@ jobs:
       - name: Rust toolchain
         shell: bash
         run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Compile and verify distribution
+      - name: Compile protected shaders and verify distribution
         env:
           VI_EOS_PRODUCT_ID: ${{ secrets.VI_EOS_PRODUCT_ID }}
           VI_EOS_SANDBOX_ID: ${{ secrets.VI_EOS_SANDBOX_ID }}
@@ -126,7 +126,7 @@ jobs:
           VI_EOS_CLIENT_ID: ${{ secrets.VI_EOS_CLIENT_ID }}
           VI_EOS_CLIENT_SECRET: ${{ secrets.VI_EOS_CLIENT_SECRET }}
         run: python ci/pipeline.py build ${{ matrix.platform }}
-      - name: Seal verified InDev archive before upload
+      - name: Recheck packaged shaders and seal before upload
         env:
           MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
         run: python ci/pipeline.py seal ${{ matrix.platform }}

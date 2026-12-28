@@ -153,6 +153,33 @@ def public_archive(path, platform, selected_profile="release"):
     return (path, sidecar)
 
 
+def verify_archive_shaders(archive, platform, source):
+    """Independently scan the exact executable members just before encryption.
+
+    Call only after public_archive has checked all names/types and the checksum.
+    No private shader text or scan output is exposed to public logs/artifacts.
+    """
+    scanner = source / "scripts" / "check_shader_artifacts.py"
+    require(scanner.is_file(), "Missing required protected shader verifier")
+    exe_name = "moondustry.exe" if platform.startswith("windows-") else "moondustry"
+    member = f"moondustry-{platform}/{exe_name}"
+    # Copy only the expected regular executable, never archive-extract arbitrary names.
+    with tempfile.TemporaryDirectory(prefix="moondustry-shader-verify-") as temp:
+        executable = Path(temp) / exe_name
+        with executable.open("wb") as target:
+            if PLATFORMS[platform][2] == ".zip":
+                with zipfile.ZipFile(archive) as package, package.open(member) as original:
+                    shutil.copyfileobj(original, target)
+            else:
+                with tarfile.open(archive, "r:gz") as package, package.extractfile(member) as original:
+                    shutil.copyfileobj(original, target)
+        # Do not pass archive passwords, repository credentials, EOS configuration
+        # or GitHub Actions command-file paths to this private-source subprocess.
+        env = {k: v for k, v in os.environ.items() if k not in {"MOONDUSTRY_BUILD_PASSWORD", "SOURCE_READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE", "GITHUB_EVENT_PATH"} and not k.startswith(("ACTIONS_", "VI_EOS_"))}
+        quiet([sys.executable, str(scanner), str(executable)], cwd=source, env=env,
+              label="Protected shader artifact verification")
+
+
 def archive_password():
     value = os.environ.get("MOONDUSTRY_BUILD_PASSWORD", "")
     # User-selected password, never a workflow input or a repository variable.
@@ -241,12 +268,16 @@ def seal(platform):
     selected_profile = profile()
     filename = f"moondustry-{platform}{PLATFORMS[platform][2]}"
     inner = source / "dist" / (tag + "-" + selected_profile) / filename
+    # Independently validate the distributable archive and actual executable before
+    # opening the encryption stage or staging any files for upload.
+    public_archive(inner, platform, selected_profile)
+    verify_archive_shaders(inner, platform, source)
     out = ROOT / "verified-artifact"
     require(not out.exists(), "Unexpected encrypted artifact staging directory")
     out.mkdir()
     seal_archive(inner, platform, selected_profile, out, archive_password())
     require({x.name for x in out.iterdir()} == {sealed_name(platform), sealed_name(platform) + ".sha256"}, "Unexpected public staging files")
-    print(f"{platform} verified: AES-256 encrypted archive and SHA-256 only.")
+    print(f"{platform} protected shader scan passed; AES-256 encrypted archive and SHA-256 only.")
 
 
 def build(platform):
@@ -261,7 +292,7 @@ def build(platform):
                CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_DEV_STRIP="debuginfo")
     require(all(env.get(n, "").strip() for n in EOS), "Missing EOS client configuration")
     print(f"Building {platform}; private compiler output suppressed.", flush=True)
-    args = [sys.executable, "scripts/package.py", "--public", "--require-eos-credentials"]
+    args = [sys.executable, "scripts/package.py", "--public", "--artifact-only-shaders", "--require-eos-credentials"]
     if selected_profile == "debug":
         args.append("--debug")
     # Do not publish compiler lines, source fragments, paths, or credential values.
@@ -274,7 +305,7 @@ def build(platform):
         categories = (
             ("cargo compilation", ("Cargo build failed for", "could not compile")),
             ("Rust type/name error", ("error[E",)),
-            ("shader build/validation", ("shader validation", "shader compilation", "WGSL", "naga::")),
+            ("shader build/validation", ("shader validation", "shader compilation", "Shader artifact scan", "WGSL", "naga::")),
             ("linker", ("linking with", "linker command failed", "undefined reference", "unresolved external symbol")),
             ("dependency or toolchain", ("failed to download", "failed to get", "Rustup installation", "rust-version")),
             ("EOS SDK configuration", ("EOS SDK", "EOS-enabled build not found", "EOS runtime not found", "EOS runtime SHA-256 mismatch")),
