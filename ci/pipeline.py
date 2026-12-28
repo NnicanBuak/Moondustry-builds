@@ -186,7 +186,10 @@ def verify_archive_shaders(archive, platform, source):
 def archive_password():
     value = os.environ.get("MOONDUSTRY_BUILD_PASSWORD", "")
     # User-selected password, never a workflow input or a repository variable.
-    require(12 <= len(value) <= 128 and value == value.strip() and all(ch.isprintable() for ch in value),
+    # Owner approved a shorter password only for this one debug prerelease.
+    # All other tags/profiles retain the normal 12-character minimum.
+    minimum = 7 if os.environ.get("RELEASE_TAG") == "v0.6.15" and profile() == "debug" else 12
+    require(minimum <= len(value) <= 128 and value == value.strip() and all(ch.isprintable() for ch in value),
             "Missing or invalid archive encryption secret")
     return value
 

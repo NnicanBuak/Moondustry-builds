@@ -178,6 +178,19 @@ class PublicArtifacts(unittest.TestCase):
                     self.assertEqual({x.name for x in (root / "verified-artifact").iterdir()},
                                      {p.sealed_name(platform), p.sealed_name(platform) + ".sha256"})
 
+    def test_one_release_short_password_exception_is_scoped(self):
+        for tag, profile, accepted in (("v0.6.15", "debug", True), ("v0.6.15", "release", False), ("v0.6.16", "debug", False), ("v0.6.14", "debug", False)):
+            with patch.dict(p.os.environ, {"RELEASE_TAG": tag, "BUILD_PROFILE": profile, "MOONDUSTRY_BUILD_PASSWORD": "fixture"}):
+                if accepted:
+                    self.assertEqual(p.archive_password(), "fixture")
+                else:
+                    with self.assertRaises(p.PipelineError): p.archive_password()
+        with patch.dict(p.os.environ, {"RELEASE_TAG": "v0.6.15", "BUILD_PROFILE": "debug", "MOONDUSTRY_BUILD_PASSWORD": ""}):
+            with self.assertRaises(p.PipelineError): p.archive_password()
+        workflow = (p.ROOT / ".github/workflows/official-release.yml").read_text(encoding="utf-8")
+        selector = "secrets[needs.request.outputs.tag == 'v0.6.15' && needs.request.outputs.profile == 'debug' && 'MOONDUSTRY_BUILD_PASSWORD_0615_DEBUG' || 'MOONDUSTRY_BUILD_PASSWORD']"
+        self.assertEqual(workflow.count(selector), 4)
+
     def test_discord_notification_exact_password_and_version(self):
         url = "https://discord.com/api/webhooks/123456789012345678/fixture-token"
         password = "Fixture * @everyone \u043f\u0430\u0440\u043e\u043b\u044c!"

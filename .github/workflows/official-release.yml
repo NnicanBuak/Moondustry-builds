@@ -73,7 +73,7 @@ jobs:
         env:
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
+          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets[needs.request.outputs.tag == 'v0.6.15' && needs.request.outputs.profile == 'debug' && 'MOONDUSTRY_BUILD_PASSWORD_0615_DEBUG' || 'MOONDUSTRY_BUILD_PASSWORD'] }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           VI_EOS_PRODUCT_ID: ${{ secrets.VI_EOS_PRODUCT_ID }}
           VI_EOS_SANDBOX_ID: ${{ secrets.VI_EOS_SANDBOX_ID }}
@@ -129,7 +129,7 @@ jobs:
         run: python ci/pipeline.py build ${{ matrix.platform }}
       - name: Recheck packaged shaders and seal before upload
         env:
-          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
+          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets[needs.request.outputs.tag == 'v0.6.15' && needs.request.outputs.profile == 'debug' && 'MOONDUSTRY_BUILD_PASSWORD_0615_DEBUG' || 'MOONDUSTRY_BUILD_PASSWORD'] }}
         run: python ci/pipeline.py seal ${{ matrix.platform }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -163,10 +163,10 @@ jobs:
       - name: Publish only independently verified binary archives
         env:
           GH_TOKEN: ${{ github.token }}
-          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
+          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets[needs.request.outputs.tag == 'v0.6.15' && needs.request.outputs.profile == 'debug' && 'MOONDUSTRY_BUILD_PASSWORD_0615_DEBUG' || 'MOONDUSTRY_BUILD_PASSWORD'] }}
         run: python ci/pipeline.py publish
       - name: Notify Discord with release link and archive password
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
+          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets[needs.request.outputs.tag == 'v0.6.15' && needs.request.outputs.profile == 'debug' && 'MOONDUSTRY_BUILD_PASSWORD_0615_DEBUG' || 'MOONDUSTRY_BUILD_PASSWORD'] }}
         run: python ci/pipeline.py notify-discord
