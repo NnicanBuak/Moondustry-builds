@@ -166,7 +166,36 @@ def build(platform):
     args = [sys.executable, "scripts/package.py", "--public", "--require-eos-credentials"]
     if selected_profile == "debug":
         args.append("--debug")
-    quiet(args, cwd=source, env=env, label=f"{platform} {selected_profile} build and package")
+    # Do not publish compiler lines, source fragments, paths, or credential values.
+    # Preserve only fixed diagnostic categories and recognized Rust error codes.
+    result = subprocess.run(args, cwd=source, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, check=False)
+    if result.returncode:
+        output = result.stdout.decode("utf-8", errors="replace")
+        labels = []
+        categories = (
+            ("cargo compilation", ("Cargo build failed for", "could not compile")),
+            ("Rust type/name error", ("error[E",)),
+            ("shader build/validation", ("shader validation", "shader compilation", "WGSL", "naga::")),
+            ("linker", ("linking with", "linker command failed", "undefined reference", "unresolved external symbol")),
+            ("dependency or toolchain", ("failed to download", "failed to get", "Rustup installation", "rust-version")),
+            ("EOS SDK configuration", ("EOS SDK", "EOS-enabled build not found", "EOS runtime not found", "EOS runtime SHA-256 mismatch")),
+            ("EOS executable linkage", ("Executable lacks EOS runtime linkage",)),
+            ("missing executable", ("Executable not found:",)),
+            ("archive validation", ("Unsafe public release archive", "EOS package incomplete", "Package profile mismatch")),
+            ("filesystem or missing asset", ("FileNotFoundError", "No such file or directory", "PermissionError")),
+            ("resource exhaustion", ("No space left on device", "out of memory", "SIGKILL", "signal: 9")),
+        )
+        for label, markers in categories:
+            if any(marker.lower() in output.lower() for marker in markers):
+                labels.append(label)
+        # Allowlist rather than echoing arbitrary substrings from build output.
+        rust_codes = ("E0061", "E0063", "E0277", "E0282", "E0308", "E0382",
+                      "E0412", "E0425", "E0432", "E0433", "E0499", "E0502",
+                      "E0596", "E0599", "E0609", "E0616")
+        codes = [code for code in rust_codes if f"error[{code}]" in output]
+        print("Safe build diagnostic: " + (", ".join(labels + codes) or "unclassified failure"), flush=True)
+        require(False, f"{platform} {selected_profile} build and package failed (exit {result.returncode})")
     filename = f"moondustry-{platform}{PLATFORMS[platform][2]}"
     files = public_archive(source / "dist" / (tag + "-" + selected_profile) / filename, platform, selected_profile)
     out = ROOT / "verified-artifact"
