@@ -74,6 +74,7 @@ jobs:
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           VI_EOS_PRODUCT_ID: ${{ secrets.VI_EOS_PRODUCT_ID }}
           VI_EOS_SANDBOX_ID: ${{ secrets.VI_EOS_SANDBOX_ID }}
           VI_EOS_DEPLOYMENT_ID: ${{ secrets.VI_EOS_DEPLOYMENT_ID }}
@@ -164,3 +165,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
         run: python ci/pipeline.py publish
+      - name: Notify Discord with release link and archive password
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
+        run: python ci/pipeline.py notify-discord

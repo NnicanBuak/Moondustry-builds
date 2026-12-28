@@ -1,6 +1,7 @@
 """Public CI orchestrator; never print private checkout or compiler diagnostics."""
 import base64
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -61,7 +62,8 @@ def quiet(args, *, cwd=None, env=None, capture=False, label="Command"):
 
 def api(token, endpoint, *extra):
     require(bool(token), "Required repository credential missing")
-    env = dict(os.environ, GH_TOKEN=token)
+    env = {k: v for k, v in os.environ.items() if k not in {"MOONDUSTRY_BUILD_PASSWORD", "DISCORD_WEBHOOK_URL"}}
+    env["GH_TOKEN"] = token
     return quiet(["gh", "api", endpoint, *extra], env=env, capture=True, label="GitHub verification")
 
 
@@ -104,6 +106,7 @@ def preflight():
     public_token = os.environ.get("GH_TOKEN", "")
     require(all(os.environ.get(n, "").strip() for n in EOS), "Missing EOS client configuration")
     archive_password()
+    discord_webhook_path()
     source_head = json.loads(api(source_token, f"repos/{SOURCE}/git/ref/heads/main"))["object"]["sha"]
     require(source_head == sha, "Requested SHA is not the current private main")
     actual_tag = publication_tag(tag, profile())
@@ -175,7 +178,7 @@ def verify_archive_shaders(archive, platform, source):
                     shutil.copyfileobj(original, target)
         # Do not pass archive passwords, repository credentials, EOS configuration
         # or GitHub Actions command-file paths to this private-source subprocess.
-        env = {k: v for k, v in os.environ.items() if k not in {"MOONDUSTRY_BUILD_PASSWORD", "SOURCE_READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE", "GITHUB_EVENT_PATH"} and not k.startswith(("ACTIONS_", "VI_EOS_"))}
+        env = {k: v for k, v in os.environ.items() if k not in {"MOONDUSTRY_BUILD_PASSWORD", "DISCORD_WEBHOOK_URL", "SOURCE_READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE", "GITHUB_EVENT_PATH"} and not k.startswith(("ACTIONS_", "VI_EOS_"))}
         quiet([sys.executable, str(scanner), str(executable)], cwd=source, env=env,
               label="Protected shader artifact verification")
 
@@ -286,7 +289,7 @@ def build(platform):
     source = Path(os.environ["RUNNER_TEMP"]) / "private-source"
     require(source.is_dir(), "Missing validated source checkout")
     # Compile without repository credentials, Actions command files or raw output.
-    env = {k: v for k, v in os.environ.items() if k not in {"MOONDUSTRY_BUILD_PASSWORD", "SOURCE_READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE", "GITHUB_EVENT_PATH"} and not k.startswith("ACTIONS_")}
+    env = {k: v for k, v in os.environ.items() if k not in {"MOONDUSTRY_BUILD_PASSWORD", "DISCORD_WEBHOOK_URL", "SOURCE_READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE", "GITHUB_EVENT_PATH"} and not k.startswith("ACTIONS_")}
     selected_profile = profile()
     env.update(CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_STRIP="symbols",
                CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_DEV_STRIP="debuginfo")
@@ -355,6 +358,52 @@ def publish():
     print(f"Published https://github.com/{PUBLIC}/releases/tag/{tag}")
 
 
+def discord_webhook_path():
+    # Accept only the configured Discord HTTPS API endpoint, never redirect or
+    # forward the archive password to an arbitrary host. Keep URL out of logs.
+    raw = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    match = re.fullmatch(r"https://discord\.com(/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_-]+)", raw)
+    require(match is not None, "Missing or invalid Discord webhook secret")
+    return match.group(1)
+
+
+def discord_message(tag, password):
+    # A fenced code block preserves password punctuation and spaces. If the
+    # password itself contains a fence, escape formatting punctuation instead.
+    if "```" not in password:
+        displayed = "```\n" + password + "\n```"
+    else:
+        displayed = re.sub(r"([\\`*_~|>#\[\]()<])", r"\\\1", password)
+    return {"content": f"**Moondustry {tag}**\nDownload: https://github.com/{PUBLIC}/releases/tag/{tag}\nArchive password (AES-256):\n{displayed}",
+            "allowed_mentions": {"parse": []}}
+
+
+def notify_discord():
+    # Runs as its own step only after `publish` succeeds. Same workflow-run
+    # secret as seal/publish; never placed in the public release or artifacts.
+    version, _ = identity()
+    tag = publication_tag(version, profile())
+    target = discord_webhook_path() + "?wait=true"
+    payload = json.dumps(discord_message(tag, archive_password()), ensure_ascii=True).encode("utf-8")
+    connection = http.client.HTTPSConnection("discord.com", timeout=20)
+    try:
+        connection.request("POST", target, body=payload,
+                           headers={"Content-Type": "application/json", "User-Agent": "Moondustry-release-notifier"})
+        response = connection.getresponse()
+        require(response.status == 200, "Discord notification failed; release remains published")
+        receipt = json.loads(response.read(65536))
+        require(isinstance(receipt, dict) and re.fullmatch(r"[0-9]{17,20}", str(receipt.get("id", ""))),
+                "Discord notification confirmation missing; release remains published")
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        # Never output the request, response, URL, password, or exception text.
+        if isinstance(error, PipelineError):
+            raise
+        raise PipelineError("Discord notification not confirmed; release remains published") from None
+    finally:
+        connection.close()
+    print("Discord release notification confirmed.")
+
+
 def request():
     if os.environ.get("GITHUB_EVENT_NAME") == "push":
         raw = json.loads((ROOT / "ci" / "build-request.json").read_text(encoding="utf-8"))
@@ -377,13 +426,14 @@ def main():
         elif command == "build": build(sys.argv[2])
         elif command == "seal": seal(sys.argv[2])
         elif command == "publish": publish()
+        elif command == "notify-discord": notify_discord()
         else: raise ValueError("Invalid CI stage")
     except PipelineError as error:
         print(str(error), file=sys.stderr)
         return 1
     except (ValueError, KeyError, OSError, tarfile.TarError, zipfile.BadZipFile, IndexError):
         # Do not echo arbitrary exception messages, paths, data, or tracebacks.
-        print(f"CI stage failed: {sys.argv[1] if len(sys.argv)>1 and sys.argv[1] in ('request','preflight','checkout','build','seal','publish') else 'unknown'}. Private details suppressed.", file=sys.stderr)
+        print(f"CI stage failed: {sys.argv[1] if len(sys.argv)>1 and sys.argv[1] in ('request','preflight','checkout','build','seal','publish','notify-discord') else 'unknown'}. Private details suppressed.", file=sys.stderr)
         return 1
     return 0
 

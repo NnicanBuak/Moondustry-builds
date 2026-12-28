@@ -1,10 +1,12 @@
 import hashlib
+import contextlib
+import json
 import io
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 import zipfile
 import pipeline as p
 
@@ -121,13 +123,14 @@ class PublicArtifacts(unittest.TestCase):
             source = Path(temp) / "private-source"
             source.mkdir()
             for profile in ("debug", "release"):
-                env = {"RUNNER_TEMP": temp, "BUILD_PROFILE": profile, **{key: "fixture" for key in p.EOS}}
+                env = {"RUNNER_TEMP": temp, "BUILD_PROFILE": profile, "DISCORD_WEBHOOK_URL": "fixture", **{key: "fixture" for key in p.EOS}}
                 with (patch.dict(p.os.environ, env),
                       patch.object(p, "identity", return_value=("v1.2.3", "a" * 40)),
                       patch.object(p.subprocess, "run", return_value=p.subprocess.CompletedProcess([], 0, stdout=b"")) as run,
                       patch.object(p, "public_archive")):
                     p.build("windows-x64")
                     args = run.call_args.args[0]
+                    self.assertNotIn("DISCORD_WEBHOOK_URL", run.call_args.kwargs["env"])
                     self.assertIn("--public", args)
                     self.assertIn("--artifact-only-shaders", args)
                     self.assertEqual("--debug" in args, profile == "debug")
@@ -174,6 +177,73 @@ class PublicArtifacts(unittest.TestCase):
                     p.seal(platform)
                     self.assertEqual({x.name for x in (root / "verified-artifact").iterdir()},
                                      {p.sealed_name(platform), p.sealed_name(platform) + ".sha256"})
+
+    def test_discord_notification_exact_password_and_version(self):
+        url = "https://discord.com/api/webhooks/123456789012345678/fixture-token"
+        password = "Fixture * @everyone \u043f\u0430\u0440\u043e\u043b\u044c!"
+        for profile in ("debug", "release"):
+            with (patch.dict(p.os.environ, {"BUILD_PROFILE": profile, "DISCORD_WEBHOOK_URL": url,
+                                          "MOONDUSTRY_BUILD_PASSWORD": password}),
+                  patch.object(p, "identity", return_value=("v1.2.3", "a" * 40)),
+                  patch.object(p.http.client, "HTTPSConnection") as connect,
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                conn = connect.return_value
+                conn.getresponse.return_value = Mock(status=200, read=Mock(return_value=b'{"id":"123456789012345678"}'))
+                p.notify_discord()
+                connect.assert_called_once_with("discord.com", timeout=20)
+                conn.request.assert_called_once()
+                args, kwargs = conn.request.call_args
+                self.assertEqual(args, ("POST", "/api/webhooks/123456789012345678/fixture-token?wait=true"))
+                payload = json.loads(kwargs["body"])
+                tag = "v1.2.3-debug" if profile == "debug" else "v1.2.3"
+                self.assertIn(f"https://github.com/{p.PUBLIC}/releases/tag/{tag}", payload["content"])
+                self.assertIn("```\n" + password + "\n```", payload["content"])
+                self.assertEqual(payload["allowed_mentions"], {"parse": []})
+                self.assertNotIn(password, output.getvalue())
+                self.assertNotIn(url, output.getvalue())
+                conn.close.assert_called_once()
+        # A literal fence cannot close the message's password formatting.
+        self.assertIn(r"\`\`\`", p.discord_message("v1.2.3", "test```password")["content"])
+
+    def test_discord_notification_failures_are_safe_and_not_retried(self):
+        secret = "fixture-password-only"
+        base = "https://discord.com/api/webhooks/123456789012345678/fixture-token"
+        env = {"BUILD_PROFILE":"release", "MOONDUSTRY_BUILD_PASSWORD":secret, "DISCORD_WEBHOOK_URL":base}
+        with (patch.dict(p.os.environ, env), patch.object(p, "identity", return_value=("v1.2.3", "a" * 40)),
+              patch.object(p.http.client, "HTTPSConnection") as connect):
+            for url in ("", "http://discord.com/api/webhooks/123456789012345678/token", base + "/github", base.replace("discord.com", "discord.com.example"), base + "?wait=true"):
+                with patch.dict(p.os.environ, {"DISCORD_WEBHOOK_URL": url}):
+                    with self.assertRaisesRegex(p.PipelineError, "Missing or invalid Discord webhook secret"):
+                        p.notify_discord()
+            connect.assert_not_called()
+            for status, body in ((302, b"redirect"), (404, secret.encode()), (200, b"invalid"), (200, b"{}")):
+                connect.reset_mock()
+                conn = connect.return_value
+                conn.getresponse.return_value = Mock(status=status, read=Mock(return_value=body))
+                with self.assertRaises(p.PipelineError) as error:
+                    p.notify_discord()
+                self.assertNotIn(secret, str(error.exception))
+                self.assertNotIn(base, str(error.exception))
+                conn.request.assert_called_once()
+                conn.close.assert_called_once()
+            connect.reset_mock()
+            conn = connect.return_value
+            conn.request.side_effect = OSError(secret + base)
+            with self.assertRaisesRegex(p.PipelineError, "Discord notification not confirmed; release remains published") as error:
+                p.notify_discord()
+            self.assertNotIn(secret, str(error.exception))
+            conn.request.assert_called_once()
+            conn.close.assert_called_once()
+
+    def test_workflow_notifies_only_after_successful_publish(self):
+        workflow = (p.ROOT / ".github/workflows/official-release.yml").read_text(encoding="utf-8")
+        before, publish = workflow.split("  publish:\n", 1)
+        self.assertEqual(before.count("DISCORD_WEBHOOK_URL:"), 1)
+        self.assertLess(publish.index("run: python ci/pipeline.py publish"), publish.index("run: python ci/pipeline.py notify-discord"))
+        self.assertNotIn("always()", publish)
+        self.assertNotIn("continue-on-error", publish)
+        self.assertEqual(publish.count("DISCORD_WEBHOOK_URL:"), 1)
+        self.assertNotIn("DISCORD_WEBHOOK_URL", before.split("  build:\n", 1)[1])
 
     def test_both_version_aliases_block_publication(self):
         for existing in [b"v0.6.13\n", b"0.6.13\n"]:
