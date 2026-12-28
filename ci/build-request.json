@@ -1,5 +1,6 @@
 {
   "version": "v0.6.14",
   "profile": "debug",
-  "source_sha": "f2f979c4ef83aad0b3ee221178157bf98d82dc93"
+  "source_sha": "f2f979c4ef83aad0b3ee221178157bf98d82dc93",
+  "request_id": "retry-safe-diagnostics-20261228"
 }
