@@ -155,8 +155,9 @@ def public_archive(path, platform, selected_profile="release"):
 
 def archive_password():
     value = os.environ.get("MOONDUSTRY_BUILD_PASSWORD", "")
-    # High-entropy URL-safe secret, not a workflow input or a repository variable.
-    require(re.fullmatch(r"[A-Za-z0-9_-]{24,128}", value) is not None, "Missing or invalid archive encryption secret")
+    # User-selected password, never a workflow input or a repository variable.
+    require(12 <= len(value) <= 128 and value == value.strip() and all(ch.isprintable() for ch in value),
+            "Missing or invalid archive encryption secret")
     return value
 
 
@@ -195,7 +196,8 @@ def check_sealed(path, platform, selected_profile, password):
     with path.open("rb") as f:
         require(checksum.read_text(encoding="ascii").split() == [digest(f), path.name], "Invalid encrypted archive checksum")
     # A deliberately incorrect password MUST fail even to list names (header encryption).
-    require(seven_run(["l", "-slt", str(path)], "wrong-password-for-verification", allow_failure=True) != 0,
+    wrong_password = "wrong-password-for-verification" if password != "wrong-password-for-verification" else "different-verification-password"
+    require(seven_run(["l", "-slt", str(path)], wrong_password, allow_failure=True) != 0,
             "Encrypted archive header is readable without the secret")
     listing = seven_run(["l", "-slt", str(path)], password, capture=True).decode("utf-8", errors="replace")
     parts = listing.replace("\r\n", "\n").split("----------\n", 1)

@@ -99,6 +99,23 @@ class PublicArtifacts(unittest.TestCase):
                         sealed, sha = p.seal_archive(inner, platform, profile, out, password)
                         self.assertEqual({x.name for x in out.iterdir()}, {sealed.name, sha.name})
 
+    def test_user_selected_password_with_spaces_punctuation_and_unicode(self):
+        password = "Fixture test пароль! 123"
+        with patch.dict(p.os.environ, {"MOONDUSTRY_BUILD_PASSWORD": password}):
+            self.assertEqual(p.archive_password(), password)
+        for invalid in ("", "short", " spaces on ends ", "contains\nnewline1"):
+            with patch.dict(p.os.environ, {"MOONDUSTRY_BUILD_PASSWORD": invalid}):
+                with self.assertRaises(ValueError): p.archive_password()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            platform = "windows-x64"
+            runtime, _, suffix = p.PLATFORMS[platform]
+            with patch.dict(p.PLATFORMS, {platform: (runtime, hashlib.sha256(b"fixture-runtime").hexdigest(), suffix)}):
+                inner = self.package(root, platform, profile=b"debug\n")
+                out = root / "sealed"
+                out.mkdir()
+                p.seal_archive(inner, platform, "debug", out, password)
+
     def test_both_version_aliases_block_publication(self):
         for existing in [b"v0.6.13\n", b"0.6.13\n"]:
             with patch.object(p, "api", return_value=existing):
