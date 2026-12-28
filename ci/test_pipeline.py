@@ -59,6 +59,46 @@ class PublicArtifacts(unittest.TestCase):
         with patch.object(p, "api", return_value=b"v0.6.14-debug\n"):
             with self.assertRaises(ValueError): p.check_version("test", p.PUBLIC, "v0.6.14-debug")
 
+    def test_seal_requires_password_and_rejects_plaintext_or_wrong_password(self):
+        password = "test-password-fixture-only-1234567"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            platform = "windows-x64"
+            runtime, _, suffix = p.PLATFORMS[platform]
+            with patch.dict(p.PLATFORMS, {platform: (runtime, hashlib.sha256(b"fixture-runtime").hexdigest(), suffix)}):
+                archive = self.package(root, platform, profile=b"debug\n")
+                out = root / "sealed"
+                out.mkdir()
+                sealed, sha = p.seal_archive(archive, platform, "debug", out, password)
+                self.assertEqual({x.name for x in out.iterdir()}, {sealed.name, sha.name})
+                self.assertEqual(p.check_sealed(sealed, platform, "debug", password), (sealed, sha))
+                with self.assertRaises(ValueError):
+                    p.check_sealed(sealed, platform, "debug", "incorrect-fixture-password-123456")
+                with self.assertRaises(ValueError):
+                    p.check_sealed(sealed, platform, "release", password)
+                with self.assertRaises(ValueError):
+                    p.check_sealed(archive, platform, "debug", password)
+                sha.write_text("bad", encoding="ascii")
+                with self.assertRaises(ValueError):
+                    p.check_sealed(sealed, platform, "debug", password)
+        with patch.dict(p.os.environ, {"MOONDUSTRY_BUILD_PASSWORD": ""}):
+            with self.assertRaises(ValueError): p.archive_password()
+
+    def test_every_platform_seals_inner_package_intact(self):
+        password = "test-password-fixture-only-1234567"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for platform, (runtime, _, suffix) in p.PLATFORMS.copy().items():
+                with patch.dict(p.PLATFORMS, {platform: (runtime, hashlib.sha256(b"fixture-runtime").hexdigest(), suffix)}):
+                    for profile in ("debug", "release"):
+                        directory = root / platform / profile
+                        directory.mkdir(parents=True)
+                        inner = self.package(directory, platform, profile=(profile + "\n").encode())
+                        out = directory / "out"
+                        out.mkdir()
+                        sealed, sha = p.seal_archive(inner, platform, profile, out, password)
+                        self.assertEqual({x.name for x in out.iterdir()}, {sealed.name, sha.name})
+
     def test_both_version_aliases_block_publication(self):
         for existing in [b"v0.6.13\n", b"0.6.13\n"]:
             with patch.object(p, "api", return_value=existing):

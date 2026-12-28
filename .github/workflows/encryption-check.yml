@@ -1,0 +1,26 @@
+name: Validate archive encryption
+on:
+  push:
+    branches: [main]
+    paths: ['ci/pipeline.py', 'ci/test_pipeline.py', '.github/workflows/encryption-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  encryption:
+    if: github.repository == 'NnicanBuak/Moondustry-builds' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c
+        with:
+          python-version: '3.12'
+      - name: Test encryption with synthetic packages only
+        run: python -m unittest discover -s ci -p test_pipeline.py -v

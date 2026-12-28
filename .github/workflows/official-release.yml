@@ -73,6 +73,7 @@ jobs:
         env:
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           GH_TOKEN: ${{ github.token }}
+          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
           VI_EOS_PRODUCT_ID: ${{ secrets.VI_EOS_PRODUCT_ID }}
           VI_EOS_SANDBOX_ID: ${{ secrets.VI_EOS_SANDBOX_ID }}
           VI_EOS_DEPLOYMENT_ID: ${{ secrets.VI_EOS_DEPLOYMENT_ID }}
@@ -105,6 +106,8 @@ jobs:
       - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c
         with:
           python-version: '3.12'
+      - name: Check encryption tool and run archive regression tests
+        run: python -m unittest discover -s ci -p test_pipeline.py
       - name: Fetch exact private source
         env:
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
@@ -123,6 +126,10 @@ jobs:
           VI_EOS_CLIENT_ID: ${{ secrets.VI_EOS_CLIENT_ID }}
           VI_EOS_CLIENT_SECRET: ${{ secrets.VI_EOS_CLIENT_SECRET }}
         run: python ci/pipeline.py build ${{ matrix.platform }}
+      - name: Seal verified InDev archive before upload
+        env:
+          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
+        run: python ci/pipeline.py seal ${{ matrix.platform }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verified-${{ matrix.platform }}
@@ -155,4 +162,5 @@ jobs:
       - name: Publish only independently verified binary archives
         env:
           GH_TOKEN: ${{ github.token }}
+          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
         run: python ci/pipeline.py publish

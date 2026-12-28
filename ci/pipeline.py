@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 import zipfile
 
@@ -102,6 +103,7 @@ def preflight():
     source_token = os.environ.get("SOURCE_READ_TOKEN", "")
     public_token = os.environ.get("GH_TOKEN", "")
     require(all(os.environ.get(n, "").strip() for n in EOS), "Missing EOS client configuration")
+    archive_password()
     source_head = json.loads(api(source_token, f"repos/{SOURCE}/git/ref/heads/main"))["object"]["sha"]
     require(source_head == sha, "Requested SHA is not the current private main")
     actual_tag = publication_tag(tag, profile())
@@ -151,15 +153,109 @@ def public_archive(path, platform, selected_profile="release"):
     return (path, sidecar)
 
 
+def archive_password():
+    value = os.environ.get("MOONDUSTRY_BUILD_PASSWORD", "")
+    # High-entropy URL-safe secret, not a workflow input or a repository variable.
+    require(re.fullmatch(r"[A-Za-z0-9_-]{24,128}", value) is not None, "Missing or invalid archive encryption secret")
+    return value
+
+
+def seven_zip():
+    # Explicit native install or known runner PATH; no untrusted downloaded scripts.
+    for name in ("7zz", "7z", "7za"):
+        command = shutil.which(name)
+        if command:
+            return command
+    for path in (Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "7-Zip/7z.exe",):
+        if path.is_file():
+            return str(path)
+    raise PipelineError("7-Zip unavailable")
+
+
+def seven_run(args, password, *, cwd=None, capture=False, allow_failure=False):
+    # Never echo command lines, password or archive contents. No shell expansion.
+    env = {k: v for k, v in os.environ.items() if k not in {"MOONDUSTRY_BUILD_PASSWORD", "GH_TOKEN", "GITHUB_TOKEN", "SOURCE_READ_TOKEN"} and not k.startswith("VI_EOS_")}
+    result = subprocess.run([seven_zip(), *args, "-p" + password], cwd=cwd, env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, check=False)
+    if allow_failure:
+        return result.returncode
+    require(result.returncode == 0, "7-Zip encryption or verification failed")
+    return result.stdout if capture else None
+
+
+def sealed_name(platform):
+    return f"moondustry-{platform}.7z"
+
+
+def check_sealed(path, platform, selected_profile, password):
+    require(path.name == sealed_name(platform), "Unexpected encrypted archive name")
+    checksum = path.with_name(path.name + ".sha256")
+    require(checksum.is_file() and checksum.stat().st_size <= 256, "Invalid encrypted checksum sidecar")
+    with path.open("rb") as f:
+        require(checksum.read_text(encoding="ascii").split() == [digest(f), path.name], "Invalid encrypted archive checksum")
+    # A deliberately incorrect password MUST fail even to list names (header encryption).
+    require(seven_run(["l", "-slt", str(path)], "wrong-password-for-verification", allow_failure=True) != 0,
+            "Encrypted archive header is readable without the secret")
+    listing = seven_run(["l", "-slt", str(path)], password, capture=True).decode("utf-8", errors="replace")
+    parts = listing.replace("\r\n", "\n").split("----------\n", 1)
+    require(len(parts) == 2, "Unexpected 7-Zip listing")
+    members = []
+    for block in parts[1].strip().split("\n\n"):
+        fields = dict(line.split(" = ", 1) for line in block.splitlines() if " = " in line)
+        if not fields:
+            continue
+        require(fields.get("Encrypted") == "+" and "7zAES" in fields.get("Method", ""), "Non-AES encrypted member")
+        require(fields.get("Folder", "-") == "-" and not fields.get("Symbolic Link"), "Non-file encrypted member")
+        members.append(fields.get("Path"))
+    inner = f"moondustry-{platform}{PLATFORMS[platform][2]}"
+    require(len(members) == 2 and set(members) == {inner, inner + ".sha256"}, "Unexpected encrypted archive members")
+    with tempfile.TemporaryDirectory(prefix="moondustry-verify-") as temp:
+        private = Path(temp)
+        # Never extract arbitrary names: the exact two regular names are checked above.
+        seven_run(["x", "-y", "-o" + str(private), str(path)], password)
+        require({p.name for p in private.iterdir()} == set(members), "Unexpected decrypted file set")
+        public_archive(private / inner, platform, selected_profile)
+    return path, checksum
+
+
+def seal_archive(inner, platform, selected_profile, out, password):
+    archive, sidecar = public_archive(inner, platform, selected_profile)
+    path = out / sealed_name(platform)
+    require(not path.exists(), "Encrypted archive already exists")
+    # Original platform package stays intact; avoid another expensive compression pass.
+    seven_run(["a", "-t7z", "-mhe=on", "-mx=0", str(path.resolve()), archive.name, sidecar.name],
+              password, cwd=archive.parent)
+    with path.open("rb") as f:
+        value = digest(f)
+    path.with_name(path.name + ".sha256").write_text(f"{value}  {path.name}\n", encoding="ascii")
+    return check_sealed(path, platform, selected_profile, password)
+
+
+def seal(platform):
+    tag, _ = identity()
+    require(platform in PLATFORMS, "Unknown platform")
+    source = Path(os.environ["RUNNER_TEMP"]) / "private-source"
+    selected_profile = profile()
+    filename = f"moondustry-{platform}{PLATFORMS[platform][2]}"
+    inner = source / "dist" / (tag + "-" + selected_profile) / filename
+    out = ROOT / "verified-artifact"
+    require(not out.exists(), "Unexpected encrypted artifact staging directory")
+    out.mkdir()
+    seal_archive(inner, platform, selected_profile, out, archive_password())
+    require({x.name for x in out.iterdir()} == {sealed_name(platform), sealed_name(platform) + ".sha256"}, "Unexpected public staging files")
+    print(f"{platform} verified: AES-256 encrypted archive and SHA-256 only.")
+
+
 def build(platform):
     tag, _ = identity()
     require(platform in PLATFORMS, "Unknown platform")
     source = Path(os.environ["RUNNER_TEMP"]) / "private-source"
     require(source.is_dir(), "Missing validated source checkout")
     # Compile without repository credentials, Actions command files or raw output.
-    env = {k: v for k, v in os.environ.items() if k not in {"SOURCE_READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE", "GITHUB_EVENT_PATH"} and not k.startswith("ACTIONS_")}
+    env = {k: v for k, v in os.environ.items() if k not in {"MOONDUSTRY_BUILD_PASSWORD", "SOURCE_READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_STATE", "GITHUB_EVENT_PATH"} and not k.startswith("ACTIONS_")}
     selected_profile = profile()
-    env.update(CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_STRIP="debuginfo",
+    env.update(CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_STRIP="symbols",
                CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_DEV_STRIP="debuginfo")
     require(all(env.get(n, "").strip() for n in EOS), "Missing EOS client configuration")
     print(f"Building {platform}; private compiler output suppressed.", flush=True)
@@ -197,14 +293,8 @@ def build(platform):
         print("Safe build diagnostic: " + (", ".join(labels + codes) or "unclassified failure"), flush=True)
         require(False, f"{platform} {selected_profile} build and package failed (exit {result.returncode})")
     filename = f"moondustry-{platform}{PLATFORMS[platform][2]}"
-    files = public_archive(source / "dist" / (tag + "-" + selected_profile) / filename, platform, selected_profile)
-    out = ROOT / "verified-artifact"
-    require(not out.exists(), "Unexpected artifact staging directory")
-    out.mkdir()
-    for f in files:
-        shutil.copy2(f, out / f.name)
-    public_archive(out / filename, platform, selected_profile)
-    print(f"{platform} verified: binary package and SHA-256 only.")
+    public_archive(source / "dist" / (tag + "-" + selected_profile) / filename, platform, selected_profile)
+    print(f"{platform} verified locally; awaiting encryption before any upload.")
 
 
 def publish():
@@ -213,14 +303,15 @@ def publish():
     tag = publication_tag(version, selected_profile)
     token = os.environ["GH_TOKEN"]
     root = ROOT / "verified-downloads"
-    expected = {f"moondustry-{p}{v[2]}{s}" for p, v in PLATFORMS.items() for s in ("", ".sha256")}
+    expected = {sealed_name(p) + s for p in PLATFORMS for s in ("", ".sha256")}
     require(root.is_dir() and {p.name for p in root.iterdir()} == expected and all(p.is_file() for p in root.iterdir()), "Incomplete or unexpected build artifact set")
-    assets = [f for p, v in PLATFORMS.items() for f in public_archive(root / f"moondustry-{p}{v[2]}", p, selected_profile)]
+    password = archive_password()
+    assets = [f for p in PLATFORMS for f in check_sealed(root / sealed_name(p), p, selected_profile, password)]
     check_version(token, PUBLIC, tag)
     public_sha = os.environ["GITHUB_SHA"]
     require(re.fullmatch(r"[0-9a-f]{40}", public_sha), "Invalid public release commit")
     api(token, f"repos/{PUBLIC}/git/refs", "--method", "POST", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={public_sha}")
-    notes = f"Official Moondustry {tag} builds for Windows x64, Linux x64 and macOS ARM64. Build revision: {sha[:12]}. Share official release links, not copies of the game."
+    notes = f"Official Moondustry {tag} builds for Windows x64, Linux x64 and macOS ARM64. Build revision: {sha[:12]}. Encrypted AES-256 InDev packages. Ask for the password in the authorized Discord tester channel. Open the .7z, then extract the original platform archive. Share official release links, not copies of the game."
     release_args = ["gh", "release", "create", tag, *map(str, assets), "--repo", PUBLIC, "--verify-tag", "--draft", "--title", f"Moondustry {tag}", "--notes", notes]
     if selected_profile == "debug":
         release_args.append("--prerelease")
@@ -251,6 +342,7 @@ def main():
         elif command == "preflight": preflight()
         elif command == "checkout": checkout(); print("Exact private source checked out.")
         elif command == "build": build(sys.argv[2])
+        elif command == "seal": seal(sys.argv[2])
         elif command == "publish": publish()
         else: raise ValueError("Invalid CI stage")
     except PipelineError as error:
@@ -258,7 +350,7 @@ def main():
         return 1
     except (ValueError, KeyError, OSError, tarfile.TarError, zipfile.BadZipFile, IndexError):
         # Do not echo arbitrary exception messages, paths, data, or tracebacks.
-        print(f"CI stage failed: {sys.argv[1] if len(sys.argv)>1 and sys.argv[1] in ('request','preflight','checkout','build','publish') else 'unknown'}. Private details suppressed.", file=sys.stderr)
+        print(f"CI stage failed: {sys.argv[1] if len(sys.argv)>1 and sys.argv[1] in ('request','preflight','checkout','build','seal','publish') else 'unknown'}. Private details suppressed.", file=sys.stderr)
         return 1
     return 0
 
