@@ -79,6 +79,45 @@ def check_version(token, repo, tag):
         require(not any(ref["ref"] == f"refs/tags/{alias}" for ref in refs), "Release tag already exists")
 
 
+def validate_changelog(text):
+    """Only explicitly authored player notes, not Git log or source excerpts."""
+    notes = text.strip()
+    require(bool(notes) and len(notes.encode("utf-16-le")) // 2 <= 1250, "Missing or oversized player changelog")
+    lines = notes.splitlines()
+    require(1 <= len(lines) <= 12 and all(line.startswith("- ") and line[2:].strip() and all(c.isprintable() for c in line) and not re.search(r"[<>@`\[\]\*]|https?://|www\.", line, re.I) for line in lines), "Changelog must be plain player-facing bullets")
+    return notes
+
+
+def release_changelog(token, tag, sha):
+    document = json.loads(api(token, f"repos/{SOURCE}/contents/release-notes/{tag}.md?ref={sha}"))
+    require(document.get("type") == "file" and document.get("encoding") == "base64", "Missing agent-authored version changelog")
+    require(isinstance(document.get("size"), int) and 0 < document["size"] <= 8192, "Invalid changelog size")
+    return validate_changelog(base64.b64decode(document["content"]).decode("utf-8"))
+
+
+def check_linear_history(source_token, public_token, sha):
+    # The public tag points at the orchestration repo, not the private source.
+    pages = json.loads(api(public_token, f"repos/{PUBLIC}/releases?per_page=100", "--paginate", "--slurp"))
+    releases = [r for page in pages for r in page if not r["draft"] and r["published_at"]]
+    if not releases:
+        return
+    previous = max(releases, key=lambda r: r["published_at"])
+    match = re.search(r"Build revision: ([0-9a-f]{12,40})\.", previous.get("body") or "")
+    require(match is not None, "Previous release source revision missing")
+    prefix = match.group(1)
+    base = json.loads(api(source_token, f"repos/{SOURCE}/commits/{prefix}"))["sha"]
+    require(re.fullmatch(r"[0-9a-f]{40}", base) and base.startswith(prefix), "Previous source revision mismatch")
+    comparison = json.loads(api(source_token, f"repos/{SOURCE}/compare/{base}...{sha}?per_page=100", "--paginate", "--slurp"))
+    require(bool(comparison) and all(page["status"] in ("ahead", "identical") for page in comparison), "Release source history is not a continuation of the previous release")
+    commits = [commit for page in comparison for commit in page["commits"]]
+    require(len({commit["sha"] for commit in commits}) == len(commits) == comparison[0]["total_commits"], "Cannot verify complete release commit range")
+    require(all(len(commit["parents"]) <= 1 for commit in commits), "New merge commits detected; use rebase/fast-forward only")
+
+
+def notes_path():
+    return Path(os.environ["RUNNER_TEMP"]) / "player-release-notes.txt"
+
+
 def checkout():
     _, sha = identity()
     token = os.environ.get("SOURCE_READ_TOKEN", "")
@@ -116,7 +155,10 @@ def preflight():
     require(manifest.get("encoding") == "base64", "Unexpected manifest response")
     version = tomllib.loads(base64.b64decode(manifest["content"]).decode("utf-8"))["workspace"]["package"]["version"]
     require(tag == f"v{version}", "Cargo version does not match release tag")
-    print("Version, source revision and credentials validated.")
+    changelog = release_changelog(source_token, tag, sha)
+    discord_message(actual_tag, archive_password(), changelog)
+    check_linear_history(source_token, public_token, sha)
+    print("Version, source revision, linear history, changelog and credentials validated.")
 
 
 def digest(stream):
@@ -347,16 +389,21 @@ def publish():
     password = archive_password()
     assets = [f for p in PLATFORMS for f in check_sealed(root / sealed_name(p), p, selected_profile, password)]
     check_version(token, PUBLIC, tag)
+    changelog = release_changelog(os.environ.get("SOURCE_READ_TOKEN", ""), version, sha)
+    discord_message(tag, password, changelog)  # Check the final message before reserving a tag.
+    notes_path().write_text(changelog, encoding="utf-8")
     public_sha = os.environ["GITHUB_SHA"]
     require(re.fullmatch(r"[0-9a-f]{40}", public_sha), "Invalid public release commit")
     api(token, f"repos/{PUBLIC}/git/refs", "--method", "POST", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={public_sha}")
     notes = f"Official Moondustry {tag} builds for Windows x64, Linux x64 and macOS ARM64. Build revision: {sha[:12]}. Encrypted AES-256 InDev packages. Ask for the password in the authorized Discord tester channel. Open the .7z, then extract the original platform archive. Share official release links, not copies of the game."
+    notes += "\n\n## Что нового\n" + changelog
     release_args = ["gh", "release", "create", tag, *map(str, assets), "--repo", PUBLIC, "--verify-tag", "--draft", "--title", f"Moondustry {tag}", "--notes", notes]
     if selected_profile == "debug":
         release_args.append("--prerelease")
     quiet(release_args, label="Create draft release")
-    info = json.loads(quiet(["gh", "release", "view", tag, "--repo", PUBLIC, "--json", "assets,isDraft"], capture=True, label="Verify release assets"))
+    info = json.loads(quiet(["gh", "release", "view", tag, "--repo", PUBLIC, "--json", "assets,isDraft,body"], capture=True, label="Verify release assets and changelog"))
     require(info["isDraft"] and {a["name"] for a in info["assets"]} == expected and len(info["assets"]) == len(expected), "Incomplete draft release")
+    require(info.get("body", "").strip() == notes.strip(), "Draft release changelog mismatch")
     quiet(["gh", "release", "edit", tag, "--repo", PUBLIC, "--draft=false"], label="Publish verified release")
     print(f"Published https://github.com/{PUBLIC}/releases/tag/{tag}")
 
@@ -370,15 +417,16 @@ def discord_webhook_path():
     return match.group(1)
 
 
-def discord_message(tag, password):
+def discord_message(tag, password, changelog):
     # A fenced code block preserves password punctuation and spaces. If the
     # password itself contains a fence, escape formatting punctuation instead.
     if "```" not in password:
         displayed = "```\n" + password + "\n```"
     else:
         displayed = re.sub(r"([\\`*_~|>#\[\]()<])", r"\\\1", password)
-    return {"content": f"**Moondustry {tag}**\nDownload: https://github.com/{PUBLIC}/releases/tag/{tag}\nArchive password (AES-256):\n{displayed}",
-            "allowed_mentions": {"parse": []}}
+    content = f"**Moondustry {tag}**\nDownload: https://github.com/{PUBLIC}/releases/tag/{tag}\nArchive password (AES-256):\n{displayed}\n\n**Что нового**\n{validate_changelog(changelog)}"
+    require(len(content.encode("utf-16-le")) // 2 <= 2000, "Discord message exceeds the allowed length")
+    return {"content": content, "allowed_mentions": {"parse": []}}
 
 
 def notify_discord():
@@ -387,7 +435,7 @@ def notify_discord():
     version, _ = identity()
     tag = publication_tag(version, profile())
     target = discord_webhook_path() + "?wait=true"
-    payload = json.dumps(discord_message(tag, archive_password()), ensure_ascii=True).encode("utf-8")
+    payload = json.dumps(discord_message(tag, archive_password(), notes_path().read_text(encoding="utf-8")), ensure_ascii=True).encode("utf-8")
     connection = http.client.HTTPSConnection("discord.com", timeout=20)
     try:
         connection.request("POST", target, body=payload,

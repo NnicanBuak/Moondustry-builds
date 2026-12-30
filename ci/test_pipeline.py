@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import contextlib
 import json
@@ -12,6 +13,8 @@ import pipeline as p
 
 
 class PublicArtifacts(unittest.TestCase):
+    CHANGELOG = "- Добавлен формовщик рельефа.\n- Исправлено строительство в пещерах."
+
     def package(self, root, platform, extra=None, profile=b"release\n", executable_data=b"test executable"):
         runtime, _, suffix = p.PLATFORMS[platform]
         prefix = f"moondustry-{platform}/"
@@ -198,6 +201,7 @@ class PublicArtifacts(unittest.TestCase):
             with (patch.dict(p.os.environ, {"BUILD_PROFILE": profile, "DISCORD_WEBHOOK_URL": url,
                                           "MOONDUSTRY_BUILD_PASSWORD": password}),
                   patch.object(p, "identity", return_value=("v1.2.3", "a" * 40)),
+                  patch.object(p, "notes_path", return_value=Mock(read_text=Mock(return_value=self.CHANGELOG))),
                   patch.object(p.http.client, "HTTPSConnection") as connect,
                   contextlib.redirect_stdout(io.StringIO()) as output):
                 conn = connect.return_value
@@ -211,18 +215,20 @@ class PublicArtifacts(unittest.TestCase):
                 tag = "v1.2.3-debug" if profile == "debug" else "v1.2.3"
                 self.assertIn(f"https://github.com/{p.PUBLIC}/releases/tag/{tag}", payload["content"])
                 self.assertIn("```\n" + password + "\n```", payload["content"])
+                self.assertTrue(payload["content"].endswith(self.CHANGELOG))
                 self.assertEqual(payload["allowed_mentions"], {"parse": []})
                 self.assertNotIn(password, output.getvalue())
                 self.assertNotIn(url, output.getvalue())
                 conn.close.assert_called_once()
         # A literal fence cannot close the message's password formatting.
-        self.assertIn(r"\`\`\`", p.discord_message("v1.2.3", "test```password")["content"])
+        self.assertIn(r"\`\`\`", p.discord_message("v1.2.3", "test```password", self.CHANGELOG)["content"])
 
     def test_discord_notification_failures_are_safe_and_not_retried(self):
         secret = "fixture-password-only"
         base = "https://discord.com/api/webhooks/123456789012345678/fixture-token"
         env = {"BUILD_PROFILE":"release", "MOONDUSTRY_BUILD_PASSWORD":secret, "DISCORD_WEBHOOK_URL":base}
         with (patch.dict(p.os.environ, env), patch.object(p, "identity", return_value=("v1.2.3", "a" * 40)),
+              patch.object(p, "notes_path", return_value=Mock(read_text=Mock(return_value=self.CHANGELOG))),
               patch.object(p.http.client, "HTTPSConnection") as connect):
             for url in ("", "http://discord.com/api/webhooks/123456789012345678/token", base + "/github", base.replace("discord.com", "discord.com.example"), base + "?wait=true"):
                 with patch.dict(p.os.environ, {"DISCORD_WEBHOOK_URL": url}):
@@ -247,6 +253,46 @@ class PublicArtifacts(unittest.TestCase):
             self.assertNotIn(secret, str(error.exception))
             conn.request.assert_called_once()
             conn.close.assert_called_once()
+
+    def test_exact_revision_changelog_and_validation(self):
+        encoded = self.CHANGELOG.encode()
+        fixture = {"type":"file", "encoding":"base64", "size":len(encoded), "content":base64.b64encode(encoded).decode()}
+        with patch.object(p, "api", return_value=json.dumps(fixture).encode()) as api:
+            self.assertEqual(p.release_changelog("fixture", "v1.2.3", "a"*40), self.CHANGELOG)
+            api.assert_called_once_with("fixture", f"repos/{p.SOURCE}/contents/release-notes/v1.2.3.md?ref=" + "a"*40)
+        for bad in ("", "raw git log", "- @everyone", "- https://private.test", "- `code`", "- " + "😀"*630, "- a\n"*13, "- \x01"):
+            with self.assertRaises(p.PipelineError): p.validate_changelog(bad)
+        with patch.object(p, "api", return_value=b'{"type":"dir"}'):
+            with self.assertRaises(p.PipelineError): p.release_changelog("fixture", "v1.2.3", "a"*40)
+        self.assertLessEqual(len(p.discord_message("v123.456.789-debug", "`"*128, "- " + "x"*1248)["content"].encode("utf-16-le"))//2, 2000)
+
+    def test_linear_history_fails_closed_for_merges_divergence_and_truncation(self):
+        base, sha = "a"*40, "b"*40
+        releases = [[{"draft":False,"published_at":"2026-01-02T00:00:00Z","body":f"Build revision: {base[:12]}."}]]
+        for status, total, parents, accepted in (("ahead",1,[{"sha":base}],True),("ahead",1,[{"sha":base},{"sha":"c"*40}],False),("diverged",1,[{"sha":base}],False),("ahead",2,[{"sha":base}],False)):
+            compare = [{"status":status,"total_commits":total,"commits":[{"sha":sha,"parents":parents}]}]
+            replies = [json.dumps(x).encode() for x in (releases, {"sha":base}, compare)]
+            with patch.object(p, "api", side_effect=replies):
+                if accepted: p.check_linear_history("source", "public", sha)
+                else:
+                    with self.assertRaises(p.PipelineError): p.check_linear_history("source", "public", sha)
+
+    def test_same_summary_in_release_and_discord_without_public_password(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); down = root / "verified-downloads"; down.mkdir()
+            names = {p.sealed_name(platform)+suffix for platform in p.PLATFORMS for suffix in ("", ".sha256")}
+            for name in names: (down / name).write_bytes(b"fixture")
+            password = "fixture-password-only"
+            captured = {}
+            def quiet(args, **kw):
+                if args[:3] == ["gh", "release", "create"]: captured["body"] = args[args.index("--notes")+1]
+                if args[:3] == ["gh", "release", "view"]:
+                    return json.dumps({"isDraft":True,"assets":[{"name":name} for name in names],"body":captured["body"]}).encode()
+            with (patch.object(p, "ROOT", root), patch.object(p, "identity", return_value=("v1.2.3", "a"*40)), patch.dict(p.os.environ, {"RUNNER_TEMP":temp,"BUILD_PROFILE":"debug","GH_TOKEN":"fixture","SOURCE_READ_TOKEN":"fixture","GITHUB_SHA":"b"*40,"MOONDUSTRY_BUILD_PASSWORD":password}), patch.object(p, "release_changelog",return_value=self.CHANGELOG), patch.object(p, "check_sealed",side_effect=lambda path,*args:(path,path.with_name(path.name+".sha256"))),patch.object(p,"check_version"),patch.object(p,"api"),patch.object(p,"quiet",side_effect=quiet)):
+                p.publish()
+                self.assertTrue(captured["body"].endswith(self.CHANGELOG))
+                self.assertNotIn(password,captured["body"])
+                self.assertTrue(p.discord_message("v1.2.3-debug",password,p.notes_path().read_text(encoding="utf-8"))["content"].endswith(self.CHANGELOG))
 
     def test_workflow_notifies_only_after_successful_publish(self):
         workflow = (p.ROOT / ".github/workflows/official-release.yml").read_text(encoding="utf-8")

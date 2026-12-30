@@ -163,6 +163,7 @@ jobs:
       - name: Publish only independently verified binary archives
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           MOONDUSTRY_BUILD_PASSWORD: ${{ secrets[needs.request.outputs.tag == 'v0.6.15' && needs.request.outputs.profile == 'debug' && 'MOONDUSTRY_BUILD_PASSWORD_0615_DEBUG' || 'MOONDUSTRY_BUILD_PASSWORD'] }}
         run: python ci/pipeline.py publish
       - name: Notify Discord with release link and archive password
