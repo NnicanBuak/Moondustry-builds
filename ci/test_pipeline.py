@@ -28,7 +28,7 @@ class PublicArtifacts(unittest.TestCase):
         else:
             with tarfile.open(archive, "w:gz") as t:
                 for name, data in files.items():
-                    member = tarfile.TarInfo(name); member.size = len(data); t.addfile(member, io.BytesIO(data))
+                    member = tarfile.TarInfo(name); member.size = len(data); member.mode = 0o755 if name.endswith("/moondustry") else 0o644; t.addfile(member, io.BytesIO(data))
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         archive.with_name(archive.name + ".sha256").write_text(f"{checksum}  {archive.name}\n", encoding="ascii")
         return archive
@@ -89,7 +89,7 @@ class PublicArtifacts(unittest.TestCase):
         with patch.dict(p.os.environ, {"MOONDUSTRY_BUILD_PASSWORD": ""}):
             with self.assertRaises(ValueError): p.archive_password()
 
-    def test_every_platform_seals_inner_package_intact(self):
+    def test_every_platform_seals_direct_files_intact(self):
         password = "test-password-fixture-only-1234567"
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -103,6 +103,98 @@ class PublicArtifacts(unittest.TestCase):
                         out.mkdir()
                         sealed, sha = p.seal_archive(inner, platform, profile, out, password)
                         self.assertEqual({x.name for x in out.iterdir()}, {sealed.name, sha.name})
+                        unpacked = directory / "unpacked"
+                        unpacked.mkdir()
+                        p.seven_run(["x", "-y", "-o" + str(unpacked), str(sealed)], password)
+                        self.assertEqual({f.relative_to(unpacked).as_posix() for f in unpacked.rglob("*") if f.is_file()},
+                                         p.package_members(platform) | {p.file_manifest_name(platform)})
+                        originals = directory / "originals"
+                        originals.mkdir()
+                        self.assertEqual(p.materialize_package(inner, platform, profile, originals),
+                                         p.verify_distribution(unpacked, platform, profile, with_manifest=True))
+
+    def test_independent_publish_rejects_nested_and_tampered_direct_archive(self):
+        password = "test-password-fixture-only-1234567"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            platform = "windows-x64"
+            runtime, _, suffix = p.PLATFORMS[platform]
+            with patch.dict(p.PLATFORMS, {platform: (runtime, hashlib.sha256(b"fixture-runtime").hexdigest(), suffix)}):
+                archive = self.package(root, platform, profile=b"debug\n")
+                package_root = root / "unpacked"
+                package_root.mkdir()
+                hashes = p.materialize_package(archive, platform, "debug", package_root)
+                manifest = p.file_manifest_name(platform)
+                (package_root / manifest).write_bytes(p.file_manifest(hashes))
+                def forged(stage, cwd, files):
+                    out = root / stage
+                    out.mkdir()
+                    sealed = out / p.sealed_name(platform)
+                    p.seven_run(["a", "-t7z", "-mhe=on", "-mx=0", str(sealed), *files], password, cwd=cwd)
+                    sealed.with_name(sealed.name + ".sha256").write_text(f"{hashlib.sha256(sealed.read_bytes()).hexdigest()}  {sealed.name}\n", encoding="ascii")
+                    return sealed
+                nested = forged("old-nested", root, [archive.name, archive.name + ".sha256"])
+                with self.assertRaisesRegex(p.PipelineError, "Unexpected encrypted archive members"):
+                    p.check_sealed(nested, platform, "debug", password)
+                material = package_root / f"moondustry-{platform}/assets/materials.ron"
+                material.write_bytes(b"not the original data")
+                corrupt = forged("tampered", package_root, [*sorted(hashes), manifest])
+                with self.assertRaisesRegex(p.PipelineError, "Invalid decrypted file manifest"):
+                    p.check_sealed(corrupt, platform, "debug", password)
+                extra = package_root / "unexpected.txt"
+                extra.write_bytes(b"private fixture")
+                unexpected = forged("unexpected", package_root, [*sorted(hashes), manifest, extra.name])
+                with self.assertRaisesRegex(p.PipelineError, "Unexpected encrypted archive members"):
+                    p.check_sealed(unexpected, platform, "debug", password)
+                # Even a recomputed valid manifest does not replace the publish job's
+                # independent scan of the actual decrypted executable.
+                extra.unlink()
+                exe = package_root / f"moondustry-{platform}/moondustry.exe"
+                exe.write_bytes(b"fixture-leak")
+                hashes = {name: hashlib.sha256((package_root / name).read_bytes()).hexdigest() for name in hashes}
+                (package_root / manifest).write_bytes(p.file_manifest(hashes))
+                bad_shader = forged("bad-shader", package_root, [*sorted(hashes), manifest])
+                source = root / "private-source"
+                scanner = source / "scripts/check_shader_artifacts.py"
+                scanner.parent.mkdir(parents=True)
+                scanner.write_text("import sys\nfrom pathlib import Path\nsys.exit(1 if b'fixture-leak' in Path(sys.argv[1]).read_bytes() else 0)\n", encoding="utf-8")
+                with self.assertRaisesRegex(p.PipelineError, "Protected shader artifact verification failed"):
+                    p.check_sealed(bad_shader, platform, "debug", password, source=source)
+
+    @unittest.skipIf(p.os.name == "nt", "POSIX permissions and symlinks require a native POSIX runner")
+    def test_posix_permissions_and_link_rejection(self):
+        password = "test-password-fixture-only-1234567"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            platform = "linux-x64"
+            runtime, _, suffix = p.PLATFORMS[platform]
+            with patch.dict(p.PLATFORMS, {platform: (runtime, hashlib.sha256(b"fixture-runtime").hexdigest(), suffix)}):
+                archive = self.package(root, platform, profile=b"debug\n")
+                directory = root / "package"
+                directory.mkdir()
+                hashes = p.materialize_package(archive, platform, "debug", directory)
+                manifest = p.file_manifest_name(platform)
+                (directory / manifest).write_bytes(p.file_manifest(hashes))
+                exe = directory / f"moondustry-{platform}/moondustry"
+                exe.chmod(0o644)
+                def forged(stage, options=()):
+                    out = root / stage
+                    out.mkdir()
+                    sealed = out / p.sealed_name(platform)
+                    p.seven_run(["a", "-t7z", "-mhe=on", "-mx=0", *options, str(sealed), *sorted(hashes), manifest], password, cwd=directory)
+                    sealed.with_name(sealed.name + ".sha256").write_text(f"{hashlib.sha256(sealed.read_bytes()).hexdigest()}  {sealed.name}\n", encoding="ascii")
+                    return sealed
+                with self.assertRaisesRegex(p.PipelineError, "Missing executable permission"):
+                    p.check_sealed(forged("nonexec"), platform, "debug", password)
+                exe.chmod(0o755)
+                external = root / "outside.txt"
+                external.write_bytes(b"data")
+                material = directory / f"moondustry-{platform}/assets/materials.ron"
+                material.unlink()
+                material.symlink_to(external)
+                with self.assertRaisesRegex(p.PipelineError, "Non-file encrypted member"):
+                    p.check_sealed(forged("link", ["-snl"]), platform, "debug", password)
+                self.assertEqual(external.read_bytes(), b"data")
 
     def test_user_selected_password_with_spaces_punctuation_and_unicode(self):
         password = "Fixture test пароль! 123"
@@ -213,7 +305,11 @@ class PublicArtifacts(unittest.TestCase):
                 self.assertEqual(args, ("POST", "/api/webhooks/123456789012345678/fixture-token?wait=true"))
                 payload = json.loads(kwargs["body"])
                 tag = "v1.2.3-debug" if profile == "debug" else "v1.2.3"
-                self.assertIn(f"https://github.com/{p.PUBLIC}/releases/tag/{tag}", payload["content"])
+                self.assertIn(f"Скачать: https://github.com/{p.PUBLIC}/releases/tag/{tag}", payload["content"])
+                self.assertIn("Пароль от архива:\n", payload["content"])
+                self.assertNotIn("Download:", payload["content"])
+                self.assertNotIn("Archive password", payload["content"])
+                self.assertNotIn("AES-256", payload["content"])
                 self.assertIn("```\n" + password + "\n```", payload["content"])
                 self.assertTrue(payload["content"].endswith(self.CHANGELOG))
                 self.assertEqual(payload["allowed_mentions"], {"parse": []})
@@ -288,10 +384,12 @@ class PublicArtifacts(unittest.TestCase):
                 if args[:3] == ["gh", "release", "create"]: captured["body"] = args[args.index("--notes")+1]
                 if args[:3] == ["gh", "release", "view"]:
                     return json.dumps({"isDraft":True,"assets":[{"name":name} for name in names],"body":captured["body"]}).encode()
-            with (patch.object(p, "ROOT", root), patch.object(p, "identity", return_value=("v1.2.3", "a"*40)), patch.dict(p.os.environ, {"RUNNER_TEMP":temp,"BUILD_PROFILE":"debug","GH_TOKEN":"fixture","SOURCE_READ_TOKEN":"fixture","GITHUB_SHA":"b"*40,"MOONDUSTRY_BUILD_PASSWORD":password}), patch.object(p, "release_changelog",return_value=self.CHANGELOG), patch.object(p, "check_sealed",side_effect=lambda path,*args:(path,path.with_name(path.name+".sha256"))),patch.object(p,"check_version"),patch.object(p,"api"),patch.object(p,"quiet",side_effect=quiet)):
+            with (patch.object(p, "ROOT", root), patch.object(p, "identity", return_value=("v1.2.3", "a"*40)), patch.dict(p.os.environ, {"RUNNER_TEMP":temp,"BUILD_PROFILE":"debug","GH_TOKEN":"fixture","SOURCE_READ_TOKEN":"fixture","GITHUB_SHA":"b"*40,"MOONDUSTRY_BUILD_PASSWORD":password}), patch.object(p, "release_changelog",return_value=self.CHANGELOG), patch.object(p,"checkout",return_value=root), patch.object(p, "check_sealed",side_effect=lambda path,*args,**kwargs:(path,path.with_name(path.name+".sha256"))),patch.object(p,"check_version"),patch.object(p,"api"),patch.object(p,"quiet",side_effect=quiet)):
                 p.publish()
                 self.assertTrue(captured["body"].endswith(self.CHANGELOG))
                 self.assertNotIn(password,captured["body"])
+                self.assertIn("Extract the platform folder directly from the .7z.", captured["body"])
+                self.assertNotIn("extract the original platform archive", captured["body"])
                 self.assertTrue(p.discord_message("v1.2.3-debug",password,p.notes_path().read_text(encoding="utf-8"))["content"].endswith(self.CHANGELOG))
 
     def test_workflow_notifies_only_after_successful_publish(self):
