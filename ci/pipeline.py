@@ -168,7 +168,7 @@ def digest(stream):
 def package_members(platform):
     runtime, _, _ = PLATFORMS[platform]
     top = f"moondustry-{platform}/"
-    return {top + "moondustry" + (".exe" if platform.startswith("windows") else ""), top + runtime, top + "ThirdPartySoftwareNotice.txt", top + "build-profile.txt", top + "LICENSE.txt", top + "assets/materials.ron"}
+    return {top + "moondustry" + (".exe" if platform.startswith("windows") else ""), top + runtime, top + "ThirdPartySoftwareNotice.txt", top + "build-profile.txt", top + "LICENSE.txt", top + "assets/materials.ron", top + "assets/Exo2-OFL.txt"}
 
 
 def normalized_license(data):

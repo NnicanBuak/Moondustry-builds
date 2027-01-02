@@ -15,11 +15,12 @@ import pipeline as p
 class PublicArtifacts(unittest.TestCase):
     CHANGELOG = "- Добавлен формовщик рельефа.\n- Исправлено строительство в пещерах."
 
-    def package(self, root, platform, extra=None, profile=b"release\n", executable_data=b"test executable"):
+    def package(self, root, platform, extra=None, profile=b"release\n", executable_data=b"test executable", include_font_license=True):
         runtime, _, suffix = p.PLATFORMS[platform]
         prefix = f"moondustry-{platform}/"
         executable = "moondustry.exe" if platform.startswith("windows") else "moondustry"
         files = {prefix + executable: executable_data, prefix + runtime: b"fixture-runtime", prefix + "ThirdPartySoftwareNotice.txt": b"notice", prefix + "build-profile.txt": profile, prefix + "LICENSE.txt": (p.ROOT / "LICENSE.txt").read_bytes(), prefix + "assets/materials.ron": b"data"}
+        if include_font_license: files[prefix + "assets/Exo2-OFL.txt"] = b"font license fixture"
         if extra: files[prefix + extra] = b"private fixture"
         archive = root / f"moondustry-{platform}{suffix}"
         if suffix == ".zip":
@@ -40,6 +41,8 @@ class PublicArtifacts(unittest.TestCase):
                 with patch.dict(p.PLATFORMS, {platform: (runtime, hashlib.sha256(b"fixture-runtime").hexdigest(), suffix)}):
                     archive = self.package(root, platform)
                     self.assertEqual(len(p.public_archive(archive, platform)), 2)
+                    with self.assertRaisesRegex(p.PipelineError, "Unexpected archive members"):
+                        p.public_archive(self.package(root, platform, include_font_license=False), platform)
                     for extra in ["source.rs", "logs/game.log", "voxel_industry.pdb", "../private.txt"]:
                         with self.assertRaises(ValueError): p.public_archive(self.package(root, platform, extra), platform)
                     with self.assertRaises(ValueError): p.public_archive(self.package(root, platform, profile=b"debug\n"), platform)
