@@ -322,10 +322,12 @@ class PublicArtifacts(unittest.TestCase):
                 self.assertNotIn("AES-256", payload["content"])
                 self.assertIn("```\n" + password + "\n```", payload["content"])
                 self.assertTrue(payload["content"].endswith(self.CHANGELOG))
-                self.assertEqual(payload["allowed_mentions"], {"parse": []})
+                self.assertTrue(payload["content"].startswith(f"@everyone\n**Moondustry {tag}**\n"))
+                self.assertEqual(payload["allowed_mentions"], {"parse": ["everyone"]})
                 self.assertNotIn(password, output.getvalue())
                 self.assertNotIn(url, output.getvalue())
                 conn.close.assert_called_once()
+        self.assertIn(r"\@here", p.discord_message("v1.2.3", "test```@here", self.CHANGELOG)["content"])
         # A literal fence cannot close the message's password formatting.
         self.assertIn(r"\`\`\`", p.discord_message("v1.2.3", "test```password", self.CHANGELOG)["content"])
 

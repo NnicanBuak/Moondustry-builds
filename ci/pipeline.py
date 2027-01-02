@@ -527,10 +527,11 @@ def discord_message(tag, password, changelog):
     if "```" not in password:
         displayed = "```\n" + password + "\n```"
     else:
-        displayed = re.sub(r"([\\`*_~|>#\[\]()<])", r"\\\1", password)
-    content = f"**Moondustry {tag}**\nСкачать: https://github.com/{PUBLIC}/releases/tag/{tag}\nПароль от архива:\n{displayed}\n\n**Что нового**\n{validate_changelog(changelog)}"
+        displayed = re.sub(r"([\\`*_~|>#\[\]()<@])", r"\\\1", password)
+    content = f"@everyone\n**Moondustry {tag}**\nСкачать: https://github.com/{PUBLIC}/releases/tag/{tag}\nПароль от архива:\n{displayed}\n\n**Что нового**\n{validate_changelog(changelog)}"
     require(len(content.encode("utf-16-le")) // 2 <= 2000, "Discord message exceeds the allowed length")
-    return {"content": content, "allowed_mentions": {"parse": []}}
+    # Only the explicit release-wide mention is enabled; never ping roles or users.
+    return {"content": content, "allowed_mentions": {"parse": ["everyone"]}}
 
 
 def notify_discord():
