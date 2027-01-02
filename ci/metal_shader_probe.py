@@ -54,8 +54,10 @@ def safe_diagnostics(output):
 
 
 def manifest(target):
-    indices = sorted((target / "debug" / "build").glob("vi_render-*/out/shader_artifacts.rs"),
+    indices = sorted(set((target / "debug" / "build").glob("vi_render-*/out/shader_artifacts.rs")) | set(target.glob("*/debug/build/vi_render-*/out/shader_artifacts.rs")),
                      key=lambda p:p.stat().st_mtime, reverse=True)
+    if not indices:
+        indices = sorted(target.rglob("shader_artifacts.rs"),key=lambda p:p.stat().st_mtime,reverse=True)
     if not indices:
         raise RuntimeError("no generated shader index")
     out = indices[0].parent
@@ -83,7 +85,9 @@ def checkout():
     token = os.environ.get("SOURCE_READ_TOKEN", "")
     head = json.loads(pipeline.api(token, f"repos/{pipeline.SOURCE}/git/ref/heads/main"))["object"]["sha"]
     if head != sha:
-        raise RuntimeError("source SHA not current private main")
+        comparison=json.loads(pipeline.api(token,f"repos/{pipeline.SOURCE}/compare/{sha}...{head}"))
+        if comparison.get("status") not in ("ahead","identical") or comparison.get("merge_base_commit",{}).get("sha")!=sha:
+            raise RuntimeError("source SHA is not in private main history")
     pipeline.checkout()
     print("Exact private source checked out; source and compiler output suppressed.", flush=True)
 
@@ -111,8 +115,16 @@ def probe(args):
         return 1
     files = sorted(msl.glob("*.metal"))
     if not files:
-        raise RuntimeError("MSL output missing")
-    emit_report({"phase": "shader_identity", "architecture": platform.machine(), "modules": manifest(target),
+        emit_report({"phase":"naga_msl_emit","status":"no_stage_files","test_executed":"1 passed" in output})
+        return 1
+    emit_report({"phase":"naga_msl_emit","status":"passed","stage_count":len(files)})
+    manifest_failed=False
+    try:
+        modules=manifest(target)
+    except (RuntimeError,OSError,UnicodeError):
+        modules=[];manifest_failed=True
+        emit_report({"phase":"shader_manifest","status":"unavailable"})
+    emit_report({"phase": "shader_identity", "architecture": platform.machine(), "modules": modules,
                  "msl_sha256": [digest(p) for p in files], "stage_count": len(files)})
     if platform.system() != "Darwin":
         return 0
@@ -120,7 +132,7 @@ def probe(args):
     if code:
         emit_report({"phase": "apple_compiler", "status": "unavailable", "exit": code, **safe_diagnostics(output)})
         return 1
-    failed = 0
+    failed = int(manifest_failed)
     for i, file in enumerate(files, 1):
         air = base / f"stage-{i}.air"
         code, output = run(["xcrun", "-sdk", "macosx", "metal", "-std=metal2.4", "-c", str(file), "-o", str(air)], source, env, 180)
@@ -154,7 +166,10 @@ def main():
             checkout()
             return 0
         return probe(args)
-    except Exception:
+    except Exception as error:
+        kind=type(error).__name__
+        allowed={"OSError","FileNotFoundError","PermissionError","KeyError","RuntimeError","ValueError","TypeError","AttributeError","UnicodeDecodeError"}
+        emit_report({"phase":"infrastructure","category":kind if kind in allowed else "other","status":"failed"})
         print("Diagnostic infrastructure failed; private details suppressed.", file=sys.stderr)
         return 1
 

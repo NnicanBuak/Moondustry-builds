@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       source_sha:
-        description: Exact current private main commit SHA
+        description: Exact commit on private main history
         required: true
         type: string
       request_id:
