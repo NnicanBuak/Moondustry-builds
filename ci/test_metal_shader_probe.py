@@ -38,6 +38,17 @@ class ProbeSafety(unittest.TestCase):
         self.assertIsNone(probe.safe_scene_metrics(raw.replace("visible=123", "visible=99999", 1)))
         self.assertIsNone(probe.safe_scene_metrics(raw + "\n" + rows[0]))
 
+    def test_reflection_metrics_release_only_complete_bounded_numeric_grid(self):
+        rows = [f"authored_reflection_probe asset={a} pose={p} shadow={s} visible=123 changed=5 blue_off=0 blue_on=0 history=2"
+                for a in range(3) for p in range(2) for s in range(2)]
+        raw = "test prefix ... " + "\n".join(rows) + "\nprivate shader source TOKEN=abc"
+        metrics = probe.safe_reflection_metrics(raw)
+        self.assertEqual(len(metrics["rows"]), 12)
+        self.assertNotIn("TOKEN", json.dumps(metrics))
+        self.assertIsNone(probe.safe_reflection_metrics("\n".join(rows[:-1])))
+        self.assertIsNone(probe.safe_reflection_metrics(raw.replace("changed=5", "changed=99999", 1)))
+        self.assertIsNone(probe.safe_reflection_metrics(raw + "\n" + rows[0]))
+
     def test_manifest_uses_exact_named_artifacts_without_source(self):
         with tempfile.TemporaryDirectory() as d:
             target=Path(d); out=target/"debug"/"build"/"vi_render-test"/"out"; out.mkdir(parents=True)

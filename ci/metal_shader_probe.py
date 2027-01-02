@@ -79,6 +79,20 @@ def safe_scene_metrics(output):
     return {"control": int(controls[0]), "rows": [list(row) for row in sorted(rows)]}
 
 
+def safe_reflection_metrics(output):
+    # The scene harness emits only bounded counts for three assets, two distances,
+    # and two shadow states. Never emit raw stdout or images from the private run.
+    pattern = (r"(?m)(?:^|\s)authored_reflection_probe asset=([0-2]) pose=([0-1]) shadow=([0-1]) "
+               r"visible=(\d{1,5}) changed=(\d{1,5}) blue_off=(\d{1,5}) blue_on=(\d{1,5}) "
+               r"history=(\d{1,5})\s*$")
+    rows = [tuple(map(int, row)) for row in re.findall(pattern, output)]
+    expected = {(a, p, s) for a in range(3) for p in range(2) for s in range(2)}
+    if (len(rows) != len(expected) or {(a,p,s) for a,p,s,*_ in rows} != expected
+            or any(not 100 < r[3] <= 65536 or any(v > r[3] for v in r[4:7]) or r[7] > 65536 for r in rows)):
+        return None
+    return {"rows": [list(row) for row in sorted(rows)]}
+
+
 def manifest(target):
     indices = sorted(set((target / "debug" / "build").glob("vi_render-*/out/shader_artifacts.rs")) | set(target.glob("*/debug/build/vi_render-*/out/shader_artifacts.rs")),
                      key=lambda p:p.stat().st_mtime, reverse=True)
@@ -118,6 +132,15 @@ def checkout():
     print("Exact private source checked out; source and compiler output suppressed.", flush=True)
 
 
+def native_reflection_probe(command, source, env, timeout=420):
+    code, output = run(command + ["authored_model_reflection_probe", "--", "--ignored", "--nocapture", "--test-threads=1"], source, env, timeout)
+    metrics = safe_reflection_metrics(output)
+    ok = code == 0 and metrics is not None
+    emit_report({"phase": "native_scene_reflection_probe", "status": "passed" if ok else "failed",
+                 "exit": code, "metrics": metrics, **safe_diagnostics(output)})
+    return int(not ok)
+
+
 def probe(args):
     base = Path(args.scratch or os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "moondustry-metal-diagnostic"
     base.mkdir(parents=True, exist_ok=True)
@@ -135,6 +158,13 @@ def probe(args):
                "--features", "precompiled-shaders-only"]
     if args.offline:
         command.insert(2, "--offline")
+    if args.kind == "reflection":
+        # The exact production shaders already passed the separate full probe.
+        # This invocation saves hosted minutes by exercising only the real GPU scene.
+        code, output = run(["swift", "-e", 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "NO_GPU" : "GPU_PRESENT")'], source, env, 60)
+        available = platform.system() == "Darwin" and code == 0 and output.strip() == "GPU_PRESENT"
+        emit_report({"phase": "native_metal_adapter", "status": "available" if available else "unavailable_or_unknown"})
+        return native_reflection_probe(command, source, env, timeout=900) if available else 1
     code, output = run(command + ["embedded_model_shaders_emit_msl", "--", "--test-threads=1"], source, env, 1800)
     if code:
         emit_report({"phase": "naga_msl_emit", "status": "failed", "exit": code, **safe_diagnostics(output)})
@@ -197,6 +227,7 @@ def probe(args):
         failed += not ok
         emit_report({"phase": "native_scene_depth_probe", "status": "passed" if ok else "failed",
                      "exit": code, "metrics": metrics, **safe_diagnostics(output)})
+        failed += native_reflection_probe(command, source, env)
     return int(bool(failed))
 
 
@@ -207,6 +238,7 @@ def main():
     parser.add_argument("--target")
     parser.add_argument("--scratch")
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--kind", choices=("full", "reflection"), default="full")
     args = parser.parse_args()
     try:
         if args.stage == "checkout":

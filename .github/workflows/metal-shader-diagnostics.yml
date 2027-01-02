@@ -15,6 +15,14 @@ on:
         description: Diagnostic invocation identifier
         required: true
         type: string
+      kind:
+        description: Full compiler and GPU checks, or targeted reflection scene only
+        type: choice
+        required: false
+        default: full
+        options:
+          - full
+          - reflection
 permissions:
   contents: read
 concurrency:
@@ -45,4 +53,6 @@ jobs:
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Compile real model shader stages with Apple Metal and probe GPU
-        run: python ci/metal_shader_probe.py probe
+        env:
+          PROBE_KIND: ${{ inputs.kind }}
+        run: python ci/metal_shader_probe.py probe --kind "$PROBE_KIND"
