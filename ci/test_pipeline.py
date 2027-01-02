@@ -192,7 +192,14 @@ class PublicArtifacts(unittest.TestCase):
                 material = directory / f"moondustry-{platform}/assets/materials.ron"
                 material.unlink()
                 material.symlink_to(external)
-                with self.assertRaisesRegex(p.PipelineError, "Non-file encrypted member"):
+                # Every native extractor must reject an actual symlink before
+                # hashing it. Some macOS 7-Zip builds dereference -snl links
+                # instead of recording a symlink member; those archives must
+                # still fail closed on the independently verified manifest.
+                with self.assertRaisesRegex(p.PipelineError, "Non-regular decrypted member"):
+                    p.verify_distribution(directory, platform, "debug", with_manifest=True)
+                with self.assertRaisesRegex(p.PipelineError,
+                        "^(Non-file encrypted member|Non-regular decrypted member|Invalid decrypted file manifest)$"):
                     p.check_sealed(forged("link", ["-snl"]), platform, "debug", password)
                 self.assertEqual(external.read_bytes(), b"data")
 
