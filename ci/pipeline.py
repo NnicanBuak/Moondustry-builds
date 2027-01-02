@@ -481,25 +481,59 @@ def build(platform):
     print(f"{platform} verified locally; awaiting encryption before any upload.")
 
 
-def publish():
+RECOVERY_072_RUN = 53317173156
+RECOVERY_072_PUBLIC_SHA = "9d7f39969c3285cca600189e9293f7487880e851"
+RECOVERY_072_PRIVATE_SHA = "4da3c635970c4f68cd9828c94c0af6970a226923"
+RECOVERY_072_ARTIFACTS = {"verified-windows-x64": 18474876233, "verified-linux-x64": 18474002309}
+
+
+def recovery_072_identity():
+    require(identity() == ("v0.7.2", RECOVERY_072_PRIVATE_SHA) and profile() == "debug",
+            "Recovery is only authorized for v0.7.2-debug")
+
+
+def verify_recovery_072():
+    recovery_072_identity()
+    token = os.environ["GH_TOKEN"]
+    run = json.loads(api(token, f"repos/{PUBLIC}/actions/runs/{RECOVERY_072_RUN}"))
+    require(run.get("status") == "completed" and run.get("conclusion") == "cancelled"
+            and run.get("head_sha") == RECOVERY_072_PUBLIC_SHA and run.get("head_branch") == "main"
+            and run.get("path") == ".github/workflows/official-release.yml",
+            "Original release run does not match the authorized recovery")
+    artifacts = json.loads(api(token, f"repos/{PUBLIC}/actions/runs/{RECOVERY_072_RUN}/artifacts"))
+    rows = artifacts.get("artifacts", [])
+    require(len(rows) == len(RECOVERY_072_ARTIFACTS)
+            and {r.get("name"): r.get("id") for r in rows} == RECOVERY_072_ARTIFACTS
+            and all(r.get("expired") is False and r.get("workflow_run", {}).get("id") == RECOVERY_072_RUN
+                    and r.get("workflow_run", {}).get("head_sha") == RECOVERY_072_PUBLIC_SHA for r in rows),
+            "Original verified artifacts unavailable or unexpected")
+    print("Verified exact original Windows and Linux artifact provenance.")
+
+
+def publish(*, recovery_072=False):
     version, sha = identity()
     selected_profile = profile()
+    platforms = ("windows-x64", "linux-x64") if recovery_072 else tuple(PLATFORMS)
+    if recovery_072:
+        verify_recovery_072()
+        check_linear_history(os.environ.get("SOURCE_READ_TOKEN", ""), os.environ["GH_TOKEN"], sha)
     tag = publication_tag(version, selected_profile)
     token = os.environ["GH_TOKEN"]
     root = ROOT / "verified-downloads"
-    expected = {sealed_name(p) + s for p in PLATFORMS for s in ("", ".sha256")}
+    expected = {sealed_name(p) + s for p in platforms for s in ("", ".sha256")}
     require(root.is_dir() and {p.name for p in root.iterdir()} == expected and all(p.is_file() for p in root.iterdir()), "Incomplete or unexpected build artifact set")
     password = archive_password()
     source = checkout()  # Independent exact-revision shader verification, before reserving any tag.
-    assets = [f for p in PLATFORMS for f in check_sealed(root / sealed_name(p), p, selected_profile, password, source=source)]
+    assets = [f for p in platforms for f in check_sealed(root / sealed_name(p), p, selected_profile, password, source=source)]
     check_version(token, PUBLIC, tag)
     changelog = release_changelog(os.environ.get("SOURCE_READ_TOKEN", ""), version, sha)
-    discord_message(tag, password, changelog)  # Check the final message before reserving a tag.
+    discord_message(tag, password, changelog, recovery_072=recovery_072)  # Check the final message before reserving a tag.
     notes_path().write_text(changelog, encoding="utf-8")
     public_sha = os.environ["GITHUB_SHA"]
     require(re.fullmatch(r"[0-9a-f]{40}", public_sha), "Invalid public release commit")
     api(token, f"repos/{PUBLIC}/git/refs", "--method", "POST", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={public_sha}")
-    notes = f"Official Moondustry {tag} builds for Windows x64, Linux x64 and macOS ARM64. Build revision: {sha[:12]}. Encrypted AES-256 InDev packages. Ask for the password in the authorized Discord tester channel. Extract the platform folder directly from the .7z. Share official release links, not copies of the game."
+    platform_summary = "Windows x64 and Linux x64 (macOS unavailable for this release)" if recovery_072 else "Windows x64, Linux x64 and macOS ARM64"
+    notes = f"Official Moondustry {tag} builds for {platform_summary}. Build revision: {sha[:12]}. Encrypted AES-256 InDev packages. Ask for the password in the authorized Discord tester channel. Extract the platform folder directly from the .7z. Share official release links, not copies of the game."
     notes += "\n\n## Что нового\n" + changelog
     release_args = ["gh", "release", "create", tag, *map(str, assets), "--repo", PUBLIC, "--verify-tag", "--draft", "--title", f"Moondustry {tag}", "--notes", notes]
     if selected_profile == "debug":
@@ -521,26 +555,29 @@ def discord_webhook_path():
     return match.group(1)
 
 
-def discord_message(tag, password, changelog):
+def discord_message(tag, password, changelog, *, recovery_072=False):
     # A fenced code block preserves password punctuation and spaces. If the
     # password itself contains a fence, escape formatting punctuation instead.
     if "```" not in password:
         displayed = "```\n" + password + "\n```"
     else:
         displayed = re.sub(r"([\\`*_~|>#\[\]()<@])", r"\\\1", password)
-    content = f"@everyone\n**Moondustry {tag}**\nСкачать: https://github.com/{PUBLIC}/releases/tag/{tag}\nПароль от архива:\n{displayed}\n\n**Что нового**\n{validate_changelog(changelog)}"
+    availability = "Windows и Linux. macOS в этой версии недоступна.\n" if recovery_072 else ""
+    content = f"@everyone\n**Moondustry {tag}**\n{availability}Скачать: https://github.com/{PUBLIC}/releases/tag/{tag}\nПароль от архива:\n{displayed}\n\n**Что нового**\n{validate_changelog(changelog)}"
     require(len(content.encode("utf-16-le")) // 2 <= 2000, "Discord message exceeds the allowed length")
     # Only the explicit release-wide mention is enabled; never ping roles or users.
     return {"content": content, "allowed_mentions": {"parse": ["everyone"]}}
 
 
-def notify_discord():
+def notify_discord(*, recovery_072=False):
     # Runs as its own step only after `publish` succeeds. Same workflow-run
     # secret as seal/publish; never placed in the public release or artifacts.
+    if recovery_072:
+        recovery_072_identity()
     version, _ = identity()
     tag = publication_tag(version, profile())
     target = discord_webhook_path() + "?wait=true"
-    payload = json.dumps(discord_message(tag, archive_password(), notes_path().read_text(encoding="utf-8")), ensure_ascii=True).encode("utf-8")
+    payload = json.dumps(discord_message(tag, archive_password(), notes_path().read_text(encoding="utf-8"), recovery_072=recovery_072), ensure_ascii=True).encode("utf-8")
     connection = http.client.HTTPSConnection("discord.com", timeout=20)
     try:
         connection.request("POST", target, body=payload,
@@ -582,6 +619,9 @@ def main():
         elif command == "build": build(sys.argv[2])
         elif command == "seal": seal(sys.argv[2])
         elif command == "publish": publish()
+        elif command == "verify-recovery-072": verify_recovery_072()
+        elif command == "publish-recovery-072": publish(recovery_072=True)
+        elif command == "notify-recovery-072": notify_discord(recovery_072=True)
         elif command == "notify-discord": notify_discord()
         else: raise ValueError("Invalid CI stage")
     except PipelineError as error:

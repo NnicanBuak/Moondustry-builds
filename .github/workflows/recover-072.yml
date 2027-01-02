@@ -1,0 +1,54 @@
+name: Publish 0.7.2 verified Windows and Linux only
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: official-builds
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'NnicanBuak/Moondustry-builds' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      RELEASE_TAG: v0.7.2
+      SOURCE_SHA: 4da3c635970c4f68cd9828c94c0af6970a226923
+      BUILD_PROFILE: debug
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c
+        with:
+          python-version: '3.12'
+      - name: Confirm exact cancelled run and verified artifact IDs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python ci/pipeline.py verify-recovery-072
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-windows-x64
+          path: verified-downloads
+          run-id: 53317173156
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-linux-x64
+          path: verified-downloads
+          run-id: 53317173156
+          github-token: ${{ github.token }}
+      - name: Publish only independently verified binary archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
+        run: python ci/pipeline.py publish-recovery-072
+      - name: Notify Discord after successful publication
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          MOONDUSTRY_BUILD_PASSWORD: ${{ secrets.MOONDUSTRY_BUILD_PASSWORD }}
+        run: python ci/pipeline.py notify-recovery-072

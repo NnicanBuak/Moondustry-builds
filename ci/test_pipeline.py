@@ -404,6 +404,43 @@ class PublicArtifacts(unittest.TestCase):
                 self.assertNotIn("extract the original platform archive", captured["body"])
                 self.assertTrue(p.discord_message("v1.2.3-debug",password,p.notes_path().read_text(encoding="utf-8"))["content"].endswith(self.CHANGELOG))
 
+    def test_072_recovery_provenance_is_exact_and_fail_closed(self):
+        run = {"status":"completed", "conclusion":"cancelled", "head_sha":p.RECOVERY_072_PUBLIC_SHA,
+               "head_branch":"main", "path":".github/workflows/official-release.yml"}
+        rows = [{"name":name, "id":ident, "expired":False,
+                 "workflow_run":{"id":p.RECOVERY_072_RUN, "head_sha":p.RECOVERY_072_PUBLIC_SHA}}
+                for name, ident in p.RECOVERY_072_ARTIFACTS.items()]
+        env = {"RELEASE_TAG":"v0.7.2", "SOURCE_SHA":p.RECOVERY_072_PRIVATE_SHA,
+               "BUILD_PROFILE":"debug", "GITHUB_REPOSITORY":p.PUBLIC, "GITHUB_REF":"refs/heads/main", "GH_TOKEN":"fixture"}
+        with patch.dict(p.os.environ, env):
+            with patch.object(p, "api", side_effect=[json.dumps(run).encode(), json.dumps({"artifacts":rows}).encode()]):
+                p.verify_recovery_072()
+            for bad in ([dict(rows[0], expired=True), rows[1]], [dict(rows[0], id=999), rows[1]], rows[:1]):
+                with patch.object(p, "api", side_effect=[json.dumps(run).encode(), json.dumps({"artifacts":bad}).encode()]):
+                    with self.assertRaises(p.PipelineError): p.verify_recovery_072()
+            with patch.dict(p.os.environ, {"RELEASE_TAG":"v0.7.3"}):
+                with self.assertRaises(p.PipelineError): p.verify_recovery_072()
+        payload = p.discord_message("v0.7.2-debug", "fixture-password-only", self.CHANGELOG, recovery_072=True)
+        self.assertTrue(payload["content"].startswith("@everyone\n**Moondustry v0.7.2-debug**\n"))
+        self.assertIn("macOS", payload["content"])
+
+    def test_072_recovery_publishes_only_two_verified_platforms(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); down = root / "verified-downloads"; down.mkdir()
+            names = {p.sealed_name(platform)+suffix for platform in ("windows-x64", "linux-x64") for suffix in ("", ".sha256")}
+            for name in names: (down / name).write_bytes(b"fixture")
+            captured = {}
+            def quiet(args, **kw):
+                if args[:3] == ["gh", "release", "create"]: captured["body"] = args[args.index("--notes")+1]
+                if args[:3] == ["gh", "release", "view"]:
+                    return json.dumps({"isDraft":True,"assets":[{"name":name} for name in names],"body":captured["body"]}).encode()
+            with (patch.object(p,"ROOT",root), patch.object(p,"identity",return_value=("v0.7.2",p.RECOVERY_072_PRIVATE_SHA)), patch.dict(p.os.environ,{"RUNNER_TEMP":temp,"BUILD_PROFILE":"debug","GH_TOKEN":"fixture","SOURCE_READ_TOKEN":"fixture","GITHUB_SHA":"b"*40,"MOONDUSTRY_BUILD_PASSWORD":"fixture-password-only"}), patch.object(p,"release_changelog",return_value=self.CHANGELOG), patch.object(p,"checkout",return_value=root), patch.object(p,"check_sealed",side_effect=lambda path,*args,**kwargs:(path,path.with_name(path.name+".sha256"))) as seal, patch.object(p,"verify_recovery_072"), patch.object(p,"check_linear_history"), patch.object(p,"check_version"), patch.object(p,"api"), patch.object(p,"quiet",side_effect=quiet)):
+                with self.assertRaisesRegex(p.PipelineError,"Incomplete or unexpected build artifact set"): p.publish()
+                p.publish(recovery_072=True)
+                self.assertEqual([call.args[1] for call in seal.call_args_list], ["windows-x64","linux-x64"])
+                self.assertIn("macOS unavailable for this release", captured["body"])
+                self.assertNotIn("fixture-password-only", captured["body"])
+
     def test_workflow_notifies_only_after_successful_publish(self):
         workflow = (p.ROOT / ".github/workflows/official-release.yml").read_text(encoding="utf-8")
         before, publish = workflow.split("  publish:\n", 1)
