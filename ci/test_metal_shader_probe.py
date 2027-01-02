@@ -25,6 +25,19 @@ class ProbeSafety(unittest.TestCase):
         self.assertNotIn("secret",json.dumps(report))
         self.assertNotIn("material_test_id",probe.safe_diagnostics("arbitrary source has no visible effect"))
 
+    def test_scene_metrics_release_only_complete_bounded_numeric_grid(self):
+        rows = [f"authored_model_probe asset={a} pose={p} mode={m} visible=123 order=0 moving_order=1 history=2 exact=3"
+                for a in range(3) for p in range(2) for m in range(6)]
+        header = "test prefix ... authored_model_probe control=456\n"
+        raw = header + "\n".join(rows) + "\nprivate shader source TOKEN=abc"
+        metrics = probe.safe_scene_metrics(raw)
+        self.assertEqual(len(metrics["rows"]), 36)
+        self.assertEqual(metrics["control"], 456)
+        self.assertNotIn("TOKEN", json.dumps(metrics))
+        self.assertIsNone(probe.safe_scene_metrics(header + "\n".join(rows[:-1])))
+        self.assertIsNone(probe.safe_scene_metrics(raw.replace("visible=123", "visible=99999", 1)))
+        self.assertIsNone(probe.safe_scene_metrics(raw + "\n" + rows[0]))
+
     def test_manifest_uses_exact_named_artifacts_without_source(self):
         with tempfile.TemporaryDirectory() as d:
             target=Path(d); out=target/"debug"/"build"/"vi_render-test"/"out"; out.mkdir(parents=True)

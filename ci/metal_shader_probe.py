@@ -62,6 +62,23 @@ def safe_diagnostics(output):
     return result
 
 
+def safe_scene_metrics(output):
+    # Release no pixels, paths, asset names, shader text, or arbitrary log strings.
+    # The test emits a fixed 3 x 2 x 6 diagnostic grid and positive control.
+    controls = re.findall(r"(?m)authored_model_probe control=(\d{1,5})\s*$", output)
+    pattern = (r"(?m)^authored_model_probe asset=([0-2]) pose=([0-1]) mode=([0-5]) "
+               r"visible=(\d{1,5}) order=(\d{1,5}) moving_order=(\d{1,5}) "
+               r"history=(\d{1,5}) exact=(\d{1,5})\s*$")
+    rows = [tuple(map(int, row)) for row in re.findall(pattern, output)]
+    keys = {(a, p, m) for a, p, m, *_ in rows}
+    expected = {(a, p, m) for a in range(3) for p in range(2) for m in range(6)}
+    if (len(controls) != 1 or not 100 < int(controls[0]) <= 65536
+            or len(rows) != len(expected) or keys != expected
+            or any(not 100 < row[3] <= 65536 or any(v > 65536 for v in row[4:]) for row in rows)):
+        return None
+    return {"control": int(controls[0]), "rows": [list(row) for row in sorted(rows)]}
+
+
 def manifest(target):
     indices = sorted(set((target / "debug" / "build").glob("vi_render-*/out/shader_artifacts.rs")) | set(target.glob("*/debug/build/vi_render-*/out/shader_artifacts.rs")),
                      key=lambda p:p.stat().st_mtime, reverse=True)
@@ -174,6 +191,12 @@ def probe(args):
             failed += code != 0
             emit_report({"phase": "native_model_fixture", "test": test, "status": "passed" if code == 0 else "failed",
                          "exit": code, **safe_diagnostics(output)})
+        code, output = run(command + ["authored_model_depth_order_probe", "--", "--ignored", "--nocapture", "--test-threads=1"], source, env, 420)
+        metrics = safe_scene_metrics(output)
+        ok = code == 0 and metrics is not None
+        failed += not ok
+        emit_report({"phase": "native_scene_depth_probe", "status": "passed" if ok else "failed",
+                     "exit": code, "metrics": metrics, **safe_diagnostics(output)})
     return int(bool(failed))
 
 
