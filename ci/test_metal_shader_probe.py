@@ -17,6 +17,14 @@ class ProbeSafety(unittest.TestCase):
         self.assertEqual(report["model_test_locations"],[{"line":123,"column":45}])
         self.assertNotIn("secret",json.dumps(report))
 
+    def test_material_fixture_emits_only_known_id(self):
+        raw="private shader/source info\nroughness has no visible effect\nsecret TOKEN=abc"
+        report=probe.safe_diagnostics(raw)
+        self.assertEqual(report["material_test_id"],2)
+        self.assertNotIn("roughness",json.dumps(report))
+        self.assertNotIn("secret",json.dumps(report))
+        self.assertNotIn("material_test_id",probe.safe_diagnostics("arbitrary source has no visible effect"))
+
     def test_manifest_uses_exact_named_artifacts_without_source(self):
         with tempfile.TemporaryDirectory() as d:
             target=Path(d); out=target/"debug"/"build"/"vi_render-test"/"out"; out.mkdir(parents=True)

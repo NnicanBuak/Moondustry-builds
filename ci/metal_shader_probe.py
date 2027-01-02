@@ -54,6 +54,11 @@ def safe_diagnostics(output):
     rust_locs=re.findall(r"model_tests\.rs:(\d{1,7}):(\d{1,5})",output)
     result={"categories": categories, "positions": [{"line": int(a), "column": int(b)} for a,b in locs[:20]]}
     if rust_locs: result["model_test_locations"]=[{"line":int(a),"column":int(b)} for a,b in rust_locs[:10]]
+    # Fixed redacted material-test identifier only; never emit the panic text.
+    for i, label in enumerate(("metallic", "roughness", "normal"), 1):
+        if re.search(r"(?m)^"+label+r" has no visible effect\s*$", output):
+            result["material_test_id"]=i
+            break
     return result
 
 
