@@ -41,7 +41,8 @@ def safe_diagnostics(output):
     locs = re.findall(r"\.metal:(\d{1,7}):(\d{1,5}):\s*(?:fatal )?error:", output)
     lower = output.lower()
     categories = [tag for tag, clues in (
-        ("toolchain", ("cannot execute", "unable to find", "metal toolchain", "not installed")),
+        ("toolchain", ("cannot execute", "unable to find", "metal toolchain", "not installed", "metaltoolchain", "xcrun: error")),
+        ("invalid standard flag", ("invalid value", "invalid argument", "unknown argument", "unsupported option")),
         ("unsupported feature", ("unsupported", "not supported", "unavailable")),
         ("resource binding", ("binding", "buffer index", "texture index", "sampler index")),
         ("type or overload", ("no matching function", "cannot initialize", "invalid operands", "no viable conversion")),
@@ -50,7 +51,10 @@ def safe_diagnostics(output):
         ("validation", ("validation error", "invalid shader", "shader validation", "pipeline error")),
         ("render assertion", ("assertion", "panicked at", "test result: failed")),
     ) if any(clue in lower for clue in clues)]
-    return {"categories": categories, "positions": [{"line": int(a), "column": int(b)} for a,b in locs[:20]]}
+    rust_locs=re.findall(r"model_tests\.rs:(\d{1,7}):(\d{1,5})",output)
+    result={"categories": categories, "positions": [{"line": int(a), "column": int(b)} for a,b in locs[:20]]}
+    if rust_locs: result["model_test_locations"]=[{"line":int(a),"column":int(b)} for a,b in rust_locs[:10]]
+    return result
 
 
 def manifest(target):
@@ -133,9 +137,24 @@ def probe(args):
         emit_report({"phase": "apple_compiler", "status": "unavailable", "exit": code, **safe_diagnostics(output)})
         return 1
     failed = int(manifest_failed)
+    # Compile a synthetic public shader first. A failed driver invocation must
+    # not be misclassified as a problem in private shader code.
+    toy=base/"baseline.metal"
+    toy.write_text("#include <metal_stdlib>\nusing namespace metal;\nkernel void baseline(device uint* out [[buffer(0)]], uint id [[thread_position_in_grid]]) { out[id] = id; }\n")
+    toy_air=base/"baseline.air"
+    choices=(("metal2.4",["-std=metal2.4"]),("macos-metal2.4",["-std=macos-metal2.4"]),("compiler-default",[]))
+    chosen=None
+    for label,flags in choices:
+        code,output=run(["xcrun","-sdk","macosx","metal",*flags,"-c",str(toy),"-o",str(toy_air)],source,env,60)
+        emit_report({"phase":"apple_synthetic_baseline","standard":label,"exit":code,"status":"passed" if code==0 and toy_air.is_file() else "failed",**safe_diagnostics(output)})
+        if code==0 and toy_air.is_file():chosen=flags;break
+    if chosen is None:
+        emit_report({"phase":"apple_compiler","status":"infrastructure_unavailable"})
+        failed+=1
     for i, file in enumerate(files, 1):
+        if chosen is None:break
         air = base / f"stage-{i}.air"
-        code, output = run(["xcrun", "-sdk", "macosx", "metal", "-std=metal2.4", "-c", str(file), "-o", str(air)], source, env, 180)
+        code, output = run(["xcrun", "-sdk", "macosx", "metal", *chosen, "-c", str(file), "-o", str(air)], source, env, 180)
         ok = code == 0 and air.is_file() and air.stat().st_size > 0
         failed += not ok
         emit_report({"phase": "apple_compiler", "stage": i, "msl_sha256": digest(file),

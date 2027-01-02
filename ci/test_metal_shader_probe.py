@@ -11,6 +11,12 @@ class ProbeSafety(unittest.TestCase):
         self.assertEqual(report, {"categories":["unsupported feature"], "positions":[{"line":144,"column":3}]})
         self.assertNotIn("secret", json.dumps(report))
 
+    def test_native_test_location_retains_only_line_and_column(self):
+        raw="thread panic at /private/crates/vi_render/src/model_tests.rs:123:45: secret source"
+        report=probe.safe_diagnostics(raw)
+        self.assertEqual(report["model_test_locations"],[{"line":123,"column":45}])
+        self.assertNotIn("secret",json.dumps(report))
+
     def test_manifest_uses_exact_named_artifacts_without_source(self):
         with tempfile.TemporaryDirectory() as d:
             target=Path(d); out=target/"debug"/"build"/"vi_render-test"/"out"; out.mkdir(parents=True)
