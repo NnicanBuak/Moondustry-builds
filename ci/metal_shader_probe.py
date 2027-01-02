@@ -1,0 +1,163 @@
+"""Private source diagnostics on a public runner. Never print raw compiler output or upload source."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+
+LABELS = ("glTF PBR", "glTF PBR fallback", "model shadow", "airborne grain compute")
+DENY = {"SOURCE_READ_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "DISCORD_WEBHOOK_URL",
+        "MOONDUSTRY_BUILD_PASSWORD", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH",
+        "GITHUB_STEP_SUMMARY", "GITHUB_STATE", "GITHUB_EVENT_PATH"}
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items() if k not in DENY
+            and not k.startswith(("ACTIONS_", "VI_EOS_", "MOONDUSTRY_BUILD_PASSWORD"))}
+
+
+def run(args, cwd, env, timeout):
+    try:
+        p = subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, check=False, timeout=timeout)
+        return p.returncode, p.stdout.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return 124, ""
+    except OSError:
+        return 127, ""
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def safe_diagnostics(output):
+    # Only numerical positions and fixed categories; never echo source text/paths.
+    locs = re.findall(r"\.metal:(\d{1,7}):(\d{1,5}):\s*(?:fatal )?error:", output)
+    lower = output.lower()
+    categories = [tag for tag, clues in (
+        ("toolchain", ("cannot execute", "unable to find", "metal toolchain", "not installed")),
+        ("unsupported feature", ("unsupported", "not supported", "unavailable")),
+        ("resource binding", ("binding", "buffer index", "texture index", "sampler index")),
+        ("type or overload", ("no matching function", "cannot initialize", "invalid operands", "no viable conversion")),
+        ("syntax", ("expected ", "undeclared identifier", "parse error")),
+        ("GPU adapter unavailable", ("no suitable adapter", "no adapter", "adapter not found", "request_adapter")),
+        ("validation", ("validation error", "invalid shader", "shader validation", "pipeline error")),
+        ("render assertion", ("assertion", "panicked at", "test result: failed")),
+    ) if any(clue in lower for clue in clues)]
+    return {"categories": categories, "positions": [{"line": int(a), "column": int(b)} for a,b in locs[:20]]}
+
+
+def manifest(target):
+    indices = sorted((target / "debug" / "build").glob("vi_render-*/out/shader_artifacts.rs"),
+                     key=lambda p:p.stat().st_mtime, reverse=True)
+    if not indices:
+        raise RuntimeError("no generated shader index")
+    out = indices[0].parent
+    records = re.findall(r'\("([0-9a-f]{64})", "([^"\n]+)",', indices[0].read_text(encoding="utf-8"))
+    result = []
+    for i, label in enumerate(LABELS, 1):
+        keys = [key for key, name in records if name == label]
+        if len(keys) != 1:
+            raise RuntimeError("missing targeted shader module")
+        key = keys[0]
+        spv = sorted(out.glob(f"shader_{key}*.spv"))
+        result.append({"module": i, "assembled_wgsl_sha256": key,
+                       "naga_ir_sha256": digest(out / f"shader_{key}.naga"),
+                       "spirv_sha256": [digest(p) for p in spv]})
+    return result
+
+
+def emit_report(report):
+    print(json.dumps(report, sort_keys=True), flush=True)
+
+
+def checkout():
+    import pipeline
+    _, sha = pipeline.identity()
+    token = os.environ.get("SOURCE_READ_TOKEN", "")
+    head = json.loads(pipeline.api(token, f"repos/{pipeline.SOURCE}/git/ref/heads/main"))["object"]["sha"]
+    if head != sha:
+        raise RuntimeError("source SHA not current private main")
+    pipeline.checkout()
+    print("Exact private source checked out; source and compiler output suppressed.", flush=True)
+
+
+def probe(args):
+    base = Path(args.scratch or os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "moondustry-metal-diagnostic"
+    base.mkdir(parents=True, exist_ok=True)
+    source = Path(args.source or Path(os.environ["RUNNER_TEMP"]) / "private-source").resolve()
+    target = Path(args.target or base / "target").resolve()
+    msl = base / "msl"
+    msl.mkdir(exist_ok=True)
+    if list(msl.glob("*.metal")):
+        raise RuntimeError("refusing stale MSL capture")
+    env = clean_env()
+    env.update(CARGO_TARGET_DIR=str(target), VI_MSL_CAPTURE_DIR=str(msl),
+               VI_SHADER_CACHE_DIR=str(base / "cache"), VI_GLTF_CAPTURE_DIR=str(base / "images"),
+               VI_SHADER_SOURCE="naga")
+    command = ["cargo", "test", "--locked", "-p", "vi_render", "--lib",
+               "--features", "precompiled-shaders-only"]
+    if args.offline:
+        command.insert(2, "--offline")
+    code, output = run(command + ["embedded_model_shaders_emit_msl", "--", "--test-threads=1"], source, env, 1800)
+    if code:
+        emit_report({"phase": "naga_msl_emit", "status": "failed", "exit": code, **safe_diagnostics(output)})
+        return 1
+    files = sorted(msl.glob("*.metal"))
+    if not files:
+        raise RuntimeError("MSL output missing")
+    emit_report({"phase": "shader_identity", "architecture": platform.machine(), "modules": manifest(target),
+                 "msl_sha256": [digest(p) for p in files], "stage_count": len(files)})
+    if platform.system() != "Darwin":
+        return 0
+    code, output = run(["xcrun", "-sdk", "macosx", "-f", "metal"], source, env, 30)
+    if code:
+        emit_report({"phase": "apple_compiler", "status": "unavailable", "exit": code, **safe_diagnostics(output)})
+        return 1
+    failed = 0
+    for i, file in enumerate(files, 1):
+        air = base / f"stage-{i}.air"
+        code, output = run(["xcrun", "-sdk", "macosx", "metal", "-std=metal2.4", "-c", str(file), "-o", str(air)], source, env, 180)
+        ok = code == 0 and air.is_file() and air.stat().st_size > 0
+        failed += not ok
+        emit_report({"phase": "apple_compiler", "stage": i, "msl_sha256": digest(file),
+                     "status": "passed" if ok else "failed", "exit": code, **safe_diagnostics(output)})
+    # Hosted macOS runners may not expose an actual Metal GPU. Offline compilation is not a render test.
+    code, output = run(["swift", "-e", 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "NO_GPU" : "GPU_PRESENT")'], source, env, 60)
+    available = code == 0 and output.strip() == "GPU_PRESENT"
+    emit_report({"phase": "native_metal_adapter", "status": "available" if available else "unavailable_or_unknown"})
+    if available:
+        for test in ("gltf_pbr_gpu_regression", "camera_fade_blends_and_restores_opaque_model"):
+            code, output = run(command + [test, "--", "--ignored", "--test-threads=1"], source, env, 420)
+            failed += code != 0
+            emit_report({"phase": "native_model_fixture", "test": test, "status": "passed" if code == 0 else "failed",
+                         "exit": code, **safe_diagnostics(output)})
+    return int(bool(failed))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("stage", choices=("checkout", "probe"))
+    parser.add_argument("--source")
+    parser.add_argument("--target")
+    parser.add_argument("--scratch")
+    parser.add_argument("--offline", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.stage == "checkout":
+            checkout()
+            return 0
+        return probe(args)
+    except Exception:
+        print("Diagnostic infrastructure failed; private details suppressed.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,29 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import metal_shader_probe as probe
+
+class ProbeSafety(unittest.TestCase):
+    def test_only_fixed_categories_and_numeric_positions(self):
+        raw = "/private/secret/model.metal:144:3: error: unsupported secret source text\nsecret TOKEN=abc"
+        report = probe.safe_diagnostics(raw)
+        self.assertEqual(report, {"categories":["unsupported feature"], "positions":[{"line":144,"column":3}]})
+        self.assertNotIn("secret", json.dumps(report))
+
+    def test_manifest_uses_exact_named_artifacts_without_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            target=Path(d); out=target/"debug"/"build"/"vi_render-test"/"out"; out.mkdir(parents=True)
+            lines=[]
+            for i,label in enumerate(probe.LABELS,1):
+                k=f"{i:064x}"
+                lines.append(f'(\"{k}\", \"{label}\", blah),')
+                (out/f"shader_{k}.naga").write_bytes(b"not published")
+                (out/f"shader_{k}_stage.spv").write_bytes(b"binary bytes")
+            (out/"shader_artifacts.rs").write_text("\n".join(lines))
+            result=probe.manifest(target)
+            self.assertEqual(len(result),4)
+            self.assertEqual(result[0]["module"],1)
+            self.assertNotIn("not published",json.dumps(result))
+
+if __name__ == "__main__": unittest.main()

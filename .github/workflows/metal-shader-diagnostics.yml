@@ -1,0 +1,48 @@
+name: Metal shader diagnostics
+run-name: Metal shader diagnostics (${{ inputs.request_id }})
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Private workspace version (vX.Y.Z), no release is created
+        required: true
+        type: string
+      source_sha:
+        description: Exact current private main commit SHA
+        required: true
+        type: string
+      request_id:
+        description: Diagnostic invocation identifier
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: metal-shader-diagnostics
+  cancel-in-progress: false
+jobs:
+  metal:
+    if: github.repository == 'NnicanBuak/Moondustry-builds' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      BUILD_PROFILE: debug
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c
+        with:
+          python-version: '3.12'
+      - name: Test diagnostic output redaction
+        run: python -m unittest discover -s ci -p test_metal_shader_probe.py
+      - name: Fetch exact private revision without exposing source
+        env:
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+        run: python ci/metal_shader_probe.py checkout
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Compile real model shader stages with Apple Metal and probe GPU
+        run: python ci/metal_shader_probe.py probe
